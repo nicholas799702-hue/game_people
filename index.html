@@ -1,0 +1,1324 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RPG Visual Novel Editor v1.2.0</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;700&family=Noto+Sans+JP:wght@300;400;500;700&display=swap" rel="stylesheet">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: #f5f5f5; font-family: 'Noto Sans JP', sans-serif; }
+#app { height: calc(100vh - 32px); display: flex; flex-direction: column; background: #fff; border-radius: 8px; overflow: hidden; border: 1px solid #e0e0e0; }
+.serif { font-family: 'Noto Serif JP', serif; }
+::-webkit-scrollbar { width: 5px; }
+::-webkit-scrollbar-track { background: #f5f5f5; }
+::-webkit-scrollbar-thumb { background: #ccc; border-radius: 3px; }
+@keyframes cursorBlink { 0%,100%{opacity:1} 50%{opacity:0} }
+/* Mind map styles */
+.mm-node { cursor: pointer; transition: all 0.2s; }
+.mm-node:hover rect { stroke-width: 2 !important; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="text/babel">
+const { useState, useRef, useEffect, useCallback, useMemo } = React;
+
+const COLORS = ['#7c5dcc','#5d8dcc','#cc5d7c','#5dcc8d','#cc8d5d','#5dcccc','#cc5dcc','#8dcc5d'];
+const MAX_CHOICES = 4;
+const NARRATOR_NAME = '旁白';
+
+const INIT = {
+  settings: { askPlayerName: false, defaultPlayerName: '主角' },
+  chapters: [
+    { id:'ch1', title:'第一章：相遇', branchName:'', scenes:[
+      { id:'sc1', title:'雨中的學校', bg:'', bgm:'rain', events:[
+        { id:'e1', type:'dialog', char:NARRATOR_NAME, text:'那天，天空比平時更加灰暗。', sprite:'', bg:'', showAvatar:true },
+        { id:'e2', type:'dialog', char:'真', text:'今天的天氣真差……', sprite:'', bg:'', showAvatar:true },
+        { id:'e3', type:'dialog', char:'小葵', text:'等等！你的傘……要不要一起撐？', sprite:'', bg:'', showAvatar:true },
+        { id:'e4', type:'choice', choices:[
+          { id:'c1', text:'點頭接受', jumpSceneId:'', nextEventId:'e5' },
+          { id:'c2', text:'婉拒，自己淋雨', jumpSceneId:'', nextEventId:'' }
+        ]},
+        { id:'e5', type:'dialog', char:'小葵', text:'謝謝你願意和我一起走……', sprite:'', bg:'', showAvatar:true }
+      ]}
+    ]},
+    { id:'ch2', title:'第二章：秘密', branchName:'', scenes:[
+      { id:'sc2', title:'圖書館', bg:'', bgm:'', events:[
+        { id:'e6', type:'dialog', char:'真', text:'這裡的書…好像記載著什麼秘密。', sprite:'', bg:'', showAvatar:true }
+      ]}
+    ]}
+  ],
+  chars: [
+    { id:'narrator', name:NARRATOR_NAME, avatar:'', color:'#888', sprites:[] },
+    { id:'m', name:'真',  avatar:'', color:'#7c5dcc', sprites:[] },
+    { id:'a', name:'小葵',avatar:'', color:'#5d8dcc', sprites:[] }
+  ],
+  bgs: [],
+  bgms: [
+    { id:'rain', name:'雨聲', url:'' },
+    { id:'peaceful', name:'平和', url:'' }
+  ]
+};
+
+const uid  = p => p+'_'+Date.now()+'_'+Math.random().toString(36).slice(2,5);
+const copy = d => JSON.parse(JSON.stringify(d));
+const readFile = f => new Promise(res=>{const r=new FileReader();r.onload=e=>res(e.target.result);r.readAsDataURL(f);});
+
+function useTypewriter(text, speed=35) {
+  const [shown, setShown] = useState('');
+  const [done,  setDone]  = useState(false);
+  const timer = useRef(null);
+  const idx   = useRef(0);
+  useEffect(()=>{
+    setShown(''); setDone(false); idx.current=0;
+    if(timer.current) clearInterval(timer.current);
+    if(!text){setDone(true);return;}
+    timer.current=setInterval(()=>{
+      idx.current+=1;
+      setShown(text.slice(0,idx.current));
+      if(idx.current>=text.length){clearInterval(timer.current);setDone(true);}
+    },speed);
+    return()=>clearInterval(timer.current);
+  },[text]);
+  const skip=()=>{if(timer.current)clearInterval(timer.current);setShown(text);setDone(true);};
+  return{shown,done,skip};
+}
+
+function useDragDrop(items, onReorder) {
+  const dragIdx = useRef(null);
+  const [overIdx, setOverIdx] = useState(null);
+  const onDragStart=(i)=>{dragIdx.current=i;};
+  const onDragOver=(e,i)=>{e.preventDefault();setOverIdx(i);};
+  const onDragEnd=()=>{setOverIdx(null);dragIdx.current=null;};
+  const onDrop=(i)=>{
+    const from=dragIdx.current;
+    if(from===null||from===i){setOverIdx(null);return;}
+    const arr=[...items];
+    const[moved]=arr.splice(from,1);
+    arr.splice(i,0,moved);
+    onReorder(arr);
+    setOverIdx(null);dragIdx.current=null;
+  };
+  return{onDragStart,onDragOver,onDragEnd,onDrop,overIdx};
+}
+
+/* ── Mind Map Component ── */
+function MindMap({ chapter, allChapters, onClose }) {
+  // Build nodes from scenes and their choice events
+  const scene = chapter.scenes[0]; // main scene
+  if(!scene) return null;
+
+  const events = scene.events || [];
+  const choices = events.filter(e=>e.type==='choice');
+
+  // Build tree structure
+  // Start node: chapter title
+  // Dialog events flow linearly
+  // Choice events branch out
+
+  const W = 580, H = 420;
+  const nodes = [];
+  const edges = [];
+
+  // Layout: simple left-to-right tree
+  let y = 40;
+  const cx = 60;
+  const nodeW = 140, nodeH = 36, gap = 16;
+
+  // Start node
+  nodes.push({ id:'start', label: chapter.title, x: cx, y: y, type:'chapter', w: nodeW, h: nodeH });
+  y += nodeH + gap;
+
+  let prevId = 'start';
+  let evIdx = 0;
+
+  while(evIdx < events.length) {
+    const ev = events[evIdx];
+    if(ev.type === 'dialog') {
+      const short = ev.text?.slice(0,18)||(ev.char||'');
+      const label = (ev.char && ev.char!==NARRATOR_NAME ? ev.char+': ' : '') + (short||'...');
+      const id = 'ev_'+ev.id;
+      nodes.push({id, label, x:cx, y, type:'dialog', w:nodeW, h:nodeH, evId:ev.id});
+      edges.push({from:prevId, to:id});
+      prevId = id;
+      y += nodeH + gap;
+      evIdx++;
+    } else if(ev.type === 'choice') {
+      const choiceNodeId = 'choice_'+ev.id;
+      nodes.push({id:choiceNodeId, label:'分支選項', x:cx, y, type:'choice', w:nodeW, h:nodeH});
+      edges.push({from:prevId, to:choiceNodeId});
+
+      // branch out each choice
+      const branchX = cx + nodeW + 60;
+      const numChoices = ev.choices?.length || 0;
+      const totalH = numChoices * (nodeH + gap) - gap;
+      const startY = y - totalH/2 + nodeH/2;
+
+      (ev.choices||[]).forEach((c,ci)=>{
+        const by = startY + ci*(nodeH+gap);
+        const branchId = 'branch_'+c.id;
+        nodes.push({id:branchId, label:c.text||`選項${ci+1}`, x:branchX, y:by, type:'branch', w:nodeW, h:nodeH});
+        edges.push({from:choiceNodeId, to:branchId});
+
+        // If this choice leads to a specific event
+        if(c.nextEventId) {
+          const targetEv = events.find(e=>e.id===c.nextEventId);
+          if(targetEv) {
+            const targetId = 'ev_'+c.nextEventId;
+            const tx = branchX + nodeW + 50;
+            const short = targetEv.text?.slice(0,14)||'';
+            const label2 = (targetEv.char&&targetEv.char!==NARRATOR_NAME?targetEv.char+': ':'')+short;
+            if(!nodes.find(n=>n.id===targetId+'_b'+ci)) {
+              nodes.push({id:targetId+'_b'+ci, label:label2||'跳轉', x:tx, y:by, type:'jump', w:nodeW, h:nodeH});
+              edges.push({from:branchId, to:targetId+'_b'+ci});
+            }
+          }
+        } else {
+          const nextId = 'next_'+c.id;
+          nodes.push({id:nextId, label:'繼續下一句', x:branchX+nodeW+50, y:by, type:'continue', w:nodeW, h:nodeH});
+          edges.push({from:branchId, to:nextId});
+        }
+      });
+
+      y = startY + totalH + gap*2;
+      prevId = choiceNodeId;
+      evIdx++;
+    } else {
+      evIdx++;
+    }
+  }
+
+  // END node
+  const endId = 'end';
+  nodes.push({id:endId, label:'結束 / 下一章', x:cx, y, type:'end', w:nodeW, h:nodeH});
+  edges.push({from:prevId, to:endId});
+
+  const totalH = y + nodeH + 20;
+  const svgH = Math.max(H, totalH);
+
+  const typeColor = {
+    chapter: {fill:'#ede9fe',stroke:'#7c5dcc',text:'#5b21b6'},
+    dialog:  {fill:'#f8f9fa',stroke:'#dee2e6',text:'#495057'},
+    choice:  {fill:'#fef3c7',stroke:'#f59e0b',text:'#92400e'},
+    branch:  {fill:'#fce7f3',stroke:'#ec4899',text:'#9d174d'},
+    jump:    {fill:'#d1fae5',stroke:'#10b981',text:'#065f46'},
+    continue:{fill:'#e0f2fe',stroke:'#0ea5e9',text:'#0c4a6e'},
+    end:     {fill:'#1a1a2a',stroke:'#7c5dcc',text:'#e8d8ff'},
+  };
+
+  function getNodeCenter(n){ return {x:n.x+n.w/2, y:n.y+n.h/2}; }
+
+  return (
+    <div onClick={onClose} style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.6)',display:'flex',alignItems:'center',justifyContent:'center',zIndex:500}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:'#fff',borderRadius:12,padding:24,maxWidth:'90vw',maxHeight:'90vh',overflow:'auto',boxShadow:'0 16px 48px rgba(0,0,0,0.3)',minWidth:640}}>
+        <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:16}}>
+          <h2 style={{fontSize:16,fontWeight:700,color:'#212529',margin:0}}>🗺 支線心智圖 — {chapter.title}</h2>
+          <button onClick={onClose} style={{width:28,height:28,borderRadius:'50%',border:'1px solid #dee2e6',background:'#f8f9fa',color:'#6c757d',fontSize:16,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center'}}>×</button>
+        </div>
+        {/* Legend */}
+        <div style={{display:'flex',gap:12,marginBottom:12,flexWrap:'wrap'}}>
+          {[['chapter','章節開始'],['dialog','對話'],['choice','分支點'],['branch','選項'],['jump','跳轉目標'],['continue','繼續'],['end','結束']].map(([type,label])=>(
+            <div key={type} style={{display:'flex',alignItems:'center',gap:4,fontSize:10}}>
+              <div style={{width:12,height:12,borderRadius:2,background:typeColor[type].fill,border:'1px solid '+typeColor[type].stroke}}/>
+              <span style={{color:'#6c757d'}}>{label}</span>
+            </div>
+          ))}
+        </div>
+        <div style={{overflowX:'auto',overflowY:'auto',maxHeight:'65vh'}}>
+          <svg width={W+120} height={svgH} style={{display:'block'}}>
+            <defs>
+              <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+                <path d="M0,0 L0,6 L8,3 z" fill="#adb5bd"/>
+              </marker>
+            </defs>
+            {/* Edges */}
+            {edges.map((edge,i)=>{
+              const from=nodes.find(n=>n.id===edge.from);
+              const to=nodes.find(n=>n.id===edge.to);
+              if(!from||!to) return null;
+              const fc=getNodeCenter(from);
+              const tc=getNodeCenter(to);
+              const fx=from.x+from.w, fy=fc.y;
+              const tx2=to.x, ty2=tc.y;
+              const mx=(fx+tx2)/2;
+              return(
+                <path key={i}
+                  d={`M${fx},${fy} C${mx},${fy} ${mx},${ty2} ${tx2},${ty2}`}
+                  fill="none" stroke="#adb5bd" strokeWidth="1.5"
+                  markerEnd="url(#arrow)"/>
+              );
+            })}
+            {/* Nodes */}
+            {nodes.map(n=>{
+              const col=typeColor[n.type]||typeColor.dialog;
+              const label=n.label||'';
+              const maxLen=16;
+              const display=label.length>maxLen?label.slice(0,maxLen)+'…':label;
+              return(
+                <g key={n.id} className="mm-node">
+                  <rect x={n.x} y={n.y} width={n.w} height={n.h} rx={6}
+                    fill={col.fill} stroke={col.stroke} strokeWidth="1.5"/>
+                  <text x={n.x+n.w/2} y={n.y+n.h/2} textAnchor="middle" dominantBaseline="middle"
+                    fontSize="11" fill={col.text} fontFamily="'Noto Sans JP',sans-serif" fontWeight="500">
+                    {display}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ══════ APP ══════ */
+function App(){
+  const [data,    setData]    = useState(INIT);
+  const [selCh,   setSelCh]   = useState('ch1');
+  const [selSc,   setSelSc]   = useState('sc1');
+  const [selEv,   setSelEv]   = useState('e1');
+  const [leftTab, setLeftTab] = useState('story');
+  const [expCh,   setExpCh]   = useState({ch1:true,ch2:true});
+  const [toast,   setToast]   = useState(null);
+  const [modal,   setModal]   = useState(null);
+  const [playing, setPlaying] = useState(null);
+  const [editBgId,setEditBgId]= useState(null);
+  const [editChId,setEditChId]= useState(null);
+  const [mindMapCh, setMindMapCh] = useState(null);
+
+  const bgRef=useRef(); const bgmRef=useRef(); const audioEl=useRef();
+
+  const scene  = data.chapters.flatMap(c=>c.scenes).find(s=>s.id===selSc)||null;
+  const event  = scene?.events.find(e=>e.id===selEv)||null;
+  const bgId   = event?.bg||scene?.bg||'';
+  const curBg  = data.bgs.find(b=>b.id===bgId)||null;
+  const pvChar = event?.type==='dialog'?data.chars.find(c=>c.name===event.char)||null:null;
+  const pvSpr  = pvChar?.sprites.find(s=>s.id===event?.sprite)||null;
+  const dialogEvents = scene?.events.filter(e=>e.type==='dialog')||[];
+  const isChoiceEv = event?.type==='choice';
+
+  const{shown,done,skip}=useTypewriter(event?.type==='dialog'?event.text:'',35);
+
+  const{onDragStart,onDragOver,onDragEnd,onDrop,overIdx}=useDragDrop(
+    scene?.events||[],
+    (reordered)=>{
+      const d=copy(data);
+      for(const ch of d.chapters){const sc=ch.scenes.find(s=>s.id===selSc);if(sc){sc.events=reordered;break;}}
+      save(d);
+    }
+  );
+
+  const toast$=msg=>{setToast(msg);setTimeout(()=>setToast(null),2200);};
+  const save=d=>{setData(d);toast$('已儲存');};
+
+  const updSettings=(p)=>{const d=copy(data);Object.assign(d.settings,p);save(d);};
+  const updScene=(scId,p)=>{const d=copy(data);for(const ch of d.chapters){const sc=ch.scenes.find(s=>s.id===scId);if(sc){Object.assign(sc,p);break;}}save(d);};
+  const updEv=(scId,evId,p)=>{const d=copy(data);for(const ch of d.chapters){const sc=ch.scenes.find(s=>s.id===scId);if(sc){sc.events=sc.events.map(e=>e.id===evId?{...e,...p}:e);break;}}save(d);};
+
+  const renameChapter=(chId,title)=>{const d=copy(data);const ch=d.chapters.find(c=>c.id===chId);if(ch)ch.title=title;save(d);};
+  const updateChapterBranch=(chId,branchName)=>{const d=copy(data);const ch=d.chapters.find(c=>c.id===chId);if(ch)ch.branchName=branchName;save(d);};
+
+  const addEv=(scId,type)=>{
+    const d=copy(data);const id=uid('e');
+    for(const ch of d.chapters){const sc=ch.scenes.find(s=>s.id===scId);if(sc){
+      if(type==='dialog'){
+        sc.events.push({id,type:'dialog',char:d.chars[0]?.name||NARRATOR_NAME,text:'（新台詞）',sprite:'',bg:'',showAvatar:true});
+      } else {
+        sc.events.push({id,type:'choice',choices:[{id:uid('c'),text:'選項 A',jumpSceneId:'',nextEventId:''},{id:uid('c'),text:'選項 B',jumpSceneId:'',nextEventId:''}]});
+      }
+      setSelEv(id);break;
+    }}save(d);
+  };
+  const delEv=(scId,evId)=>{if(!confirm('刪除此事件？'))return;const d=copy(data);for(const ch of d.chapters){const sc=ch.scenes.find(s=>s.id===scId);if(sc){sc.events=sc.events.filter(e=>e.id!==evId);break;}}save(d);};
+
+  const addChapter=()=>{
+    const d=copy(data);const id=uid('ch');const num=d.chapters.length+1;
+    d.chapters.push({id,title:`第${num}章：新章節`,branchName:'',scenes:[{id:uid('sc'),title:'新場景',bg:'',bgm:'',events:[]}]});
+    save(d);setExpCh(p=>({...p,[id]:true}));
+  };
+
+  const addScene=(chId)=>{
+    const d=copy(data);
+    const ch=d.chapters.find(x=>x.id===chId);
+    if(!ch) return;
+    const id=uid('sc');
+    ch.scenes.push({id,title:'新支線場景',bg:'',bgm:'',events:[]});
+    save(d);
+    setSelCh(chId);
+    setSelSc(id);
+  };
+
+  const delScene=(chId,scId)=>{
+    const ch=data.chapters.find(x=>x.id===chId);
+    if(!ch) return;
+    if(ch.scenes.length<=1){alert('每章至少需要一個場景');return;}
+    if(!confirm('刪除此場景？')) return;
+    const d=copy(data);
+    const dch=d.chapters.find(x=>x.id===chId);
+    dch.scenes=dch.scenes.filter(s=>s.id!==scId);
+    if(selSc===scId){
+      setSelSc(dch.scenes[0]?.id||'');
+    }
+    save(d);
+  };
+
+  const renameScene=(chId,scId,title)=>{
+    const d=copy(data);
+    const ch=d.chapters.find(x=>x.id===chId);
+    if(!ch) return;
+    const sc=ch.scenes.find(s=>s.id===scId);
+    if(sc) sc.title=title;
+    save(d);
+  };
+
+  const addChar=()=>{const name=prompt('輸入角色名稱：');if(!name?.trim())return;const d=copy(data);d.chars.push({id:uid('c'),name:name.trim(),avatar:'',color:COLORS[d.chars.length%COLORS.length],sprites:[]});save(d);};
+  const delChar=id=>{if(!confirm('刪除此角色？'))return;const d=copy(data);d.chars=d.chars.filter(c=>c.id!==id);save(d);};
+  const renameChar=(id,name)=>{const d=copy(data);const c=d.chars.find(c=>c.id===id);if(c)c.name=name;save(d);};
+
+  const onBgUpload=async e=>{const f=e.target.files?.[0];if(!f)return;const url=await readFile(f);const d=copy(data);d.bgs.push({id:uid('bg'),name:f.name.replace(/\.[^/.]+$/,''),cat:'自訂',url});save(d);toast$('背景已上傳');e.target.value='';};
+  const delBg=id=>{if(!confirm('刪除此背景？'))return;const d=copy(data);d.bgs=d.bgs.filter(b=>b.id!==id);save(d);};
+  const renameBg=(id,name)=>{const d=copy(data);const b=d.bgs.find(b=>b.id===id);if(b)b.name=name;save(d);};
+
+  const onBgmUpload=async e=>{const f=e.target.files?.[0];if(!f)return;const url=await readFile(f);const d=copy(data);d.bgms.push({id:uid('bgm'),name:f.name.replace(/\.[^/.]+$/,''),url});save(d);toast$('BGM 已上傳');e.target.value='';};
+  const toggleBgm=bgm=>{
+    const src=bgm.externalUrl||bgm.url;
+    if(!src)return;
+    if(playing===bgm.id){audioEl.current.pause();setPlaying(null);}
+    else{audioEl.current.src=src;audioEl.current.play().catch(()=>alert('無法播放，請確認網址正確且允許跨域存取'));setPlaying(bgm.id);}
+  };
+  const delBgm=id=>{if(!confirm('刪除此 BGM？'))return;const d=copy(data);d.bgms=d.bgms.filter(b=>b.id!==id);save(d);if(playing===id){audioEl.current.pause();setPlaying(null);}};
+
+  const handleCharUpload=async(file,type,charId)=>{const url=await readFile(file);const d=copy(data);const c=d.chars.find(c=>c.id===charId);if(!c)return;if(type==='avatar'){c.avatar=url;}else{c.sprites.push({id:uid('sp'),name:file.name.replace(/\.[^/.]+$/,''),url});}save(d);setModal(null);};
+
+  const openPlay=()=>{
+    const win=window.open('','_blank','width=1360,height=765,menubar=no,toolbar=no,location=no,status=no');
+    if(!win){alert('請允許彈出視窗');return;}
+    win.document.open();win.document.write(buildPlay(data));win.document.close();
+  };
+
+  /* Export as self-contained playable HTML */
+  const exportHTML=()=>{
+    const playHTML=buildPlay(data);
+    const blob=new Blob([playHTML],{type:'text/html;charset=utf-8'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download='visual_novel_game.html';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast$('已匯出可玩的 HTML 遊戲！');
+  };
+
+  return(
+    <div id="app">
+      <audio ref={audioEl} loop/>
+
+      {/* Header */}
+      <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',padding:'0 16px',height:48,background:'#f8f9fa',borderBottom:'1px solid #dee2e6',flexShrink:0}}>
+        <div style={{display:'flex',alignItems:'center',gap:12}}>
+          <span style={{color:'#7c5dcc',fontSize:12}}>◆</span>
+          <span className="serif" style={{fontSize:14,color:'#495057',letterSpacing:2,fontWeight:500}}>RPG VISUAL NOVEL EDITOR</span>
+          <span style={{fontSize:10,color:'#adb5bd'}}>v1.2.0</span>
+        </div>
+        <div style={{display:'flex',gap:8}}>
+          <Btn play onClick={openPlay}>▶ 播放測試</Btn>
+          <Btn onClick={exportHTML}>📦 匯出 HTML 遊戲</Btn>
+        </div>
+      </div>
+
+      <div style={{display:'flex',flex:1,overflow:'hidden'}}>
+
+        {/* ── LEFT ── */}
+        <div style={{width:260,flexShrink:0,background:'#f8f9fa',borderRight:'1px solid #dee2e6',display:'flex',flexDirection:'column'}}>
+          <div style={{display:'flex',borderBottom:'1px solid #dee2e6'}}>
+            {[['story','劇情'],['chars','人物'],['bg','背景'],['bgm','音樂']].map(([k,v])=>(
+              <TabBtn key={k} active={leftTab===k} onClick={()=>setLeftTab(k)}>{v}</TabBtn>
+            ))}
+          </div>
+          <div style={{flex:1,overflowY:'auto',padding:10}}>
+
+            {leftTab==='story'&&<>
+              <div style={{background:'#fff',border:'1px solid #dee2e6',borderRadius:8,padding:12,marginBottom:12}}>
+                <div style={{fontSize:11,fontWeight:600,color:'#495057',marginBottom:8}}>⚙️ 遊戲設定</div>
+                <label style={{display:'flex',alignItems:'center',gap:8,cursor:'pointer',marginBottom:8}}>
+                  <input type="checkbox" checked={data.settings.askPlayerName} onChange={e=>updSettings({askPlayerName:e.target.checked})} style={{width:15,height:15,accentColor:'#7c5dcc'}}/>
+                  <span style={{fontSize:11,color:'#495057',fontWeight:500}}>遊戲開始前詢問玩家名字</span>
+                </label>
+                {data.settings.askPlayerName&&<>
+                  <div style={{fontSize:10,color:'#6c757d',marginBottom:4}}>預設名稱</div>
+                  <input value={data.settings.defaultPlayerName} onChange={e=>updSettings({defaultPlayerName:e.target.value})}
+                    style={{width:'100%',border:'1px solid #ced4da',borderRadius:6,padding:'6px 10px',fontSize:11,color:'#212529',fontFamily:'inherit',marginBottom:6}}/>
+                  <div style={{fontSize:10,color:'#adb5bd',lineHeight:1.5}}>台詞中使用 <code style={{background:'#f0f0f0',padding:'1px 4px',borderRadius:3}}>{'{{player}}'}</code> 替換為玩家名字</div>
+                </>}
+              </div>
+
+              {data.chapters.map((ch,chIdx)=>(
+                <div key={ch.id} style={{marginBottom:10}}>
+                  {/* Chapter header row */}
+                  <div style={{display:'flex',alignItems:'center',gap:6,padding:'8px 10px',borderRadius:'8px 8px 0 0',background:'#fff',border:'1px solid #dee2e6',borderBottom:expCh[ch.id]?'none':'1px solid #dee2e6',cursor:'pointer'}}
+                    onClick={()=>setExpCh(p=>({...p,[ch.id]:!p[ch.id]}))}>
+                    <span style={{fontSize:9,opacity:.6,flexShrink:0}}>{expCh[ch.id]?'▼':'▶'}</span>
+                    {editChId===ch.id
+                      ?<input autoFocus value={ch.title}
+                          onChange={e=>renameChapter(ch.id,e.target.value)}
+                          onBlur={()=>setEditChId(null)}
+                          onKeyDown={e=>{if(e.key==='Enter')setEditChId(null);}}
+                          onClick={e=>e.stopPropagation()}
+                          style={{flex:1,border:'1px solid #7c5dcc',borderRadius:4,padding:'2px 6px',fontSize:11,color:'#212529',fontFamily:'inherit',outline:'none'}}/>
+                      :<span style={{flex:1,fontSize:11,fontWeight:600,color:'#495057'}}>{ch.title}</span>
+                    }
+                    <button onClick={e=>{e.stopPropagation();setEditChId(ch.id);}}
+                      style={{width:20,height:20,borderRadius:4,border:'1px solid #dee2e6',background:'transparent',color:'#adb5bd',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>✏️</button>
+                    {/* Mind map button */}
+                    <button onClick={e=>{e.stopPropagation();setMindMapCh(ch);}}
+                      style={{width:26,height:20,borderRadius:4,border:'1px solid #7c5dcc',background:'#faf5ff',color:'#7c5dcc',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0,padding:0}}
+                      title="查看支線心智圖">🗺</button>
+                    <button onClick={e=>{
+                      e.stopPropagation();
+                      if(data.chapters.length<=1){alert('至少需要保留一個章節');return;}
+                      if(!confirm('刪除「'+ch.title+'」？此操作無法還原。'))return;
+                      const d=copy(data);
+                      d.chapters=d.chapters.filter(x=>x.id!==ch.id);
+                      if(selCh===ch.id){
+                        const first=d.chapters[0];
+                        setSelCh(first?.id||'');
+                        setSelSc(first?.scenes[0]?.id||'');
+                      }
+                      save(d);
+                    }} style={{width:20,height:20,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0,lineHeight:1,padding:0}}
+                    title="刪除此章節">×</button>
+                    <span style={{fontSize:9,color:'#adb5bd',flexShrink:0}}>{ch.scenes.length}</span>
+                  </div>
+
+                  {expCh[ch.id]&&(
+                    <div style={{background:'#fff',border:'1px solid #dee2e6',borderTop:'none',borderRadius:'0 0 8px 8px',padding:'8px 10px'}}>
+                      {/* Branch name field */}
+                      <div style={{marginBottom:8}}>
+                        <div style={{fontSize:9,color:'#adb5bd',marginBottom:3,fontWeight:500}}>支線名稱（選填）</div>
+                        <input value={ch.branchName||''} placeholder="例如：好感度路線 A"
+                          onChange={e=>updateChapterBranch(ch.id,e.target.value)}
+                          style={{width:'100%',border:'1px solid #ced4da',borderRadius:5,padding:'4px 8px',fontSize:10,color:'#495057',fontFamily:'inherit',background:'#fafafa'}}/>
+                      </div>
+                      {/* Scenes */}
+                      {ch.scenes.map((sc,scIdx)=>(
+                        <div key={sc.id}
+                          style={{display:'flex',alignItems:'center',gap:6,padding:'4px 6px',marginBottom:3,borderRadius:4,fontSize:11,cursor:'pointer',
+                            background:selSc===sc.id?'#e7f1ff':'transparent',
+                            border:selSc===sc.id?'1px solid #b8d4ff':'1px solid transparent'}}>
+                          <span style={{fontSize:8,color:'#adb5bd',flexShrink:0}}>—</span>
+                          <div onClick={()=>{setSelSc(sc.id);setSelCh(ch.id);}} style={{flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',color:selSc===sc.id?'#3b6bc9':'#6c757d',fontWeight:selSc===sc.id?600:400}}>
+                            {sc.title}
+                          </div>
+                          <span style={{fontSize:9,color:'#adb5bd',flexShrink:0}}>{sc.events.length}</span>
+                          <button onClick={e=>{e.stopPropagation();delScene(ch.id,sc.id);}}
+                            style={{width:16,height:16,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:9,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0,lineHeight:1,padding:0}}>×</button>
+                        </div>
+                      ))}
+                      <button onClick={()=>addScene(ch.id)}
+                        style={{width:'100%',padding:'4px 8px',marginTop:4,borderRadius:4,border:'1px dashed #5d8dcc',background:'#f0f6ff',color:'#5d8dcc',fontSize:10,cursor:'pointer',fontFamily:'inherit',fontWeight:500}}>
+                        ＋ 新增支線場景
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+              <button onClick={addChapter}
+                style={{width:'100%',padding:8,borderRadius:6,border:'1px dashed #7c5dcc',background:'#faf5ff',color:'#7c5dcc',fontSize:11,cursor:'pointer',fontFamily:'inherit',fontWeight:600}}>
+                ＋ 新增章節
+              </button>
+            </>}
+
+            {/* CHARS — narrator included, no delete for narrator */}
+            {leftTab==='chars'&&<>
+              {data.chars.map(c=>(
+                <div key={c.id} style={{background:'#fff',border:'1px solid #dee2e6',borderRadius:8,padding:10,marginBottom:8,position:'relative'}}>
+                  {c.name!==NARRATOR_NAME&&(
+                    <button onClick={()=>delChar(c.id)}
+                      style={{position:'absolute',top:6,right:6,width:18,height:18,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',lineHeight:1,padding:0}}>×</button>
+                  )}
+                  <div style={{display:'flex',alignItems:'center',gap:10,marginBottom:10}}>
+                    <div style={{width:52,height:52,borderRadius:8,border:'2px solid '+c.color,flexShrink:0,overflow:'hidden',background:c.avatar?'transparent':c.color+'22',display:'flex',alignItems:'center',justifyContent:'center',color:c.color,fontSize:18,fontWeight:700}}>
+                      {c.avatar?<img src={c.avatar} style={{width:'100%',height:'100%',objectFit:'cover'}}/>:c.name[0]}
+                    </div>
+                    <div style={{flex:1,minWidth:0,paddingRight:c.name!==NARRATOR_NAME?16:0}}>
+                      {c.name===NARRATOR_NAME
+                        ?<div style={{fontSize:13,fontWeight:600,color:'#888',paddingBottom:2}}>旁白 <span style={{fontSize:10,color:'#adb5bd',fontWeight:400}}>(遊戲中不顯示名稱)</span></div>
+                        :<input value={c.name} onChange={e=>renameChar(c.id,e.target.value)}
+                            style={{width:'100%',border:'none',borderBottom:'1px solid #dee2e6',fontSize:13,fontWeight:600,color:'#212529',background:'transparent',outline:'none',padding:'2px 0'}}/>
+                      }
+                      <div style={{fontSize:10,color:'#6c757d',marginTop:2}}>{c.sprites.filter(s=>s.url).length} 張立繪</div>
+                    </div>
+                  </div>
+                  <div style={{display:'flex',gap:6,marginBottom: c.sprites.length>0?8:0}}>
+                    <Btn sm style={{flex:1}} onClick={()=>setModal({type:'avatar',charId:c.id})}>📷 頭像</Btn>
+                    <Btn sm style={{flex:1,opacity:c.sprites.length>=8?0.4:1,pointerEvents:c.sprites.length>=8?'none':'auto'}} onClick={()=>c.sprites.length<8&&setModal({type:'sprite',charId:c.id})}>🖼 立繪 ({c.sprites.length}/8)</Btn>
+                  </div>
+                  {/* Sprite list with delete */}
+                  {c.sprites.length>0&&(
+                    <div style={{borderTop:'1px solid #f1f3f5',paddingTop:8}}>
+                      <div style={{fontSize:10,color:'#6c757d',marginBottom:6,fontWeight:500}}>立繪列表</div>
+                      {c.sprites.map((sp,si)=>(
+                        <div key={sp.id} style={{display:'flex',alignItems:'center',gap:8,padding:'5px 6px',borderRadius:6,background:'#f8f9fa',border:'1px solid #dee2e6',marginBottom:5}}>
+                          <div style={{width:32,height:40,borderRadius:4,overflow:'hidden',border:'1px solid #dee2e6',flexShrink:0,background:'#e9ecef'}}>
+                            {sp.url?<img src={sp.url} style={{width:'100%',height:'100%',objectFit:'cover'}}/>:<span style={{fontSize:8,color:'#adb5bd',display:'flex',alignItems:'center',justifyContent:'center',height:'100%'}}>無</span>}
+                          </div>
+                          <div style={{flex:1,minWidth:0}}>
+                            <div style={{fontSize:10,color:'#495057',fontWeight:500,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{sp.name||`立繪${si+1}`}</div>
+                          </div>
+                          <button onClick={()=>{
+                            const d=copy(data);
+                            const char=d.chars.find(x=>x.id===c.id);
+                            if(char){char.sprites=char.sprites.filter(x=>x.id!==sp.id);}
+                            save(d);
+                          }} style={{width:18,height:18,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',lineHeight:1,padding:0,flexShrink:0}}>×</button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+              <button onClick={addChar} style={{width:'100%',padding:9,borderRadius:8,border:'2px dashed #7c5dcc',background:'#faf5ff',color:'#7c5dcc',fontSize:12,cursor:'pointer',fontFamily:'inherit',fontWeight:600}}>＋ 新增角色</button>
+            </>}
+
+            {leftTab==='bg'&&<>
+              {data.bgs.length===0&&(
+                <div style={{textAlign:'center',padding:'30px 0',color:'#adb5bd',fontSize:12}}>
+                  <div style={{fontSize:28,marginBottom:8}}>🖼️</div>尚未上傳任何背景<br/><span style={{fontSize:10}}>未設定背景時遊戲畫面為黑色</span>
+                </div>
+              )}
+              {data.bgs.map(bg=>(
+                <div key={bg.id} style={{background:'#fff',border:'1px solid #dee2e6',borderRadius:8,marginBottom:8,overflow:'hidden'}}>
+                  <div style={{height:68,overflow:'hidden'}}>
+                    <img src={bg.url} style={{width:'100%',height:'100%',objectFit:'cover'}}/>
+                  </div>
+                  <div style={{display:'flex',alignItems:'center',gap:6,padding:'6px 8px'}}>
+                    {editBgId===bg.id
+                      ?<input autoFocus value={bg.name} onChange={e=>renameBg(bg.id,e.target.value)}
+                          onBlur={()=>setEditBgId(null)} onKeyDown={e=>{if(e.key==='Enter')setEditBgId(null);}}
+                          style={{flex:1,border:'1px solid #7c5dcc',borderRadius:4,padding:'3px 6px',fontSize:11,color:'#212529',fontFamily:'inherit',outline:'none'}}/>
+                      :<div style={{flex:1,fontSize:11,fontWeight:500,color:'#212529',cursor:'pointer'}} onClick={()=>setEditBgId(bg.id)}>{bg.name} <span style={{fontSize:9,color:'#adb5bd'}}>✏️</span></div>
+                    }
+                    <button onClick={()=>delBg(bg.id)} style={{width:22,height:22,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:11,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>×</button>
+                  </div>
+                </div>
+              ))}
+              <input ref={bgRef} type="file" accept="image/*" style={{display:'none'}} onChange={onBgUpload}/>
+              <DashBtn onClick={()=>bgRef.current.click()}>＋ 上傳背景圖片</DashBtn>
+              <div style={{fontSize:10,color:'#adb5bd',textAlign:'center',marginTop:8}}>未設定背景 → 遊戲畫面為純黑</div>
+            </>}
+
+            {leftTab==='bgm'&&<>
+              {data.bgms.map(bgm=>(
+                <div key={bgm.id} style={{background:'#fff',border:'1px solid #dee2e6',borderRadius:8,marginBottom:8,overflow:'hidden'}}>
+                  {/* BGM header row */}
+                  <div style={{display:'flex',alignItems:'center',gap:8,padding:'8px 10px'}}>
+                    <span style={{fontSize:14,color:'#7c5dcc',flexShrink:0}}>♪</span>
+                    <div style={{flex:1,minWidth:0}}>
+                      <input value={bgm.name} onChange={e=>{
+                        const d=copy(data);
+                        const b=d.bgms.find(b=>b.id===bgm.id);
+                        if(b)b.name=e.target.value;
+                        save(d);
+                      }} style={{width:'100%',border:'none',borderBottom:'1px solid #dee2e6',fontSize:12,fontWeight:500,color:'#212529',background:'transparent',outline:'none',padding:'1px 0'}}/>
+                      <div style={{fontSize:9,marginTop:2,color:bgm.url?'#28a745':bgm.externalUrl?'#5d8dcc':'#adb5bd'}}>
+                        {bgm.url?'✅ 已上傳音檔':bgm.externalUrl?'🔗 外連網址':'無音檔'}
+                      </div>
+                    </div>
+                    {(bgm.url||bgm.externalUrl)&&<button onClick={()=>toggleBgm(bgm)} style={{width:30,height:30,borderRadius:'50%',border:'1px solid #7c5dcc',background:playing===bgm.id?'#7c5dcc':'#faf5ff',color:playing===bgm.id?'#fff':'#7c5dcc',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>{playing===bgm.id?'■':'▶'}</button>}
+                    <button onClick={()=>delBgm(bgm.id)} style={{width:30,height:30,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:14,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>×</button>
+                  </div>
+                  {/* External URL row */}
+                  <div style={{padding:'0 10px 10px',borderTop:'1px solid #f1f3f5'}}>
+                    <div style={{fontSize:9,color:'#adb5bd',marginBottom:4,marginTop:8,fontWeight:500}}>🔗 外連 MP3 網址（選填，優先於上傳檔案）</div>
+                    <div style={{display:'flex',gap:6,alignItems:'center'}}>
+                      <input
+                        value={bgm.externalUrl||''}
+                        onChange={e=>{
+                          const d=copy(data);
+                          const b=d.bgms.find(b=>b.id===bgm.id);
+                          if(b)b.externalUrl=e.target.value.trim();
+                          save(d);
+                        }}
+                        placeholder="https://example.com/music.mp3"
+                        style={{flex:1,border:'1px solid #ced4da',borderRadius:6,padding:'5px 8px',fontSize:10,color:'#212529',fontFamily:'inherit',background:'#fafafa'}}/>
+                      {bgm.externalUrl&&(
+                        <button onClick={()=>{
+                          const d=copy(data);
+                          const b=d.bgms.find(b=>b.id===bgm.id);
+                          if(b)b.externalUrl='';
+                          save(d);
+                          if(playing===bgm.id){audioEl.current.pause();setPlaying(null);}
+                        }} style={{fontSize:9,padding:'4px 8px',borderRadius:4,border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',cursor:'pointer',fontFamily:'inherit',flexShrink:0,whiteSpace:'nowrap'}}>清除</button>
+                      )}
+                    </div>
+                    {!bgm.externalUrl&&(
+                      <div style={{fontSize:9,color:'#adb5bd',marginTop:4,lineHeight:1.4}}>
+                        支援直連 MP3/OGG/WAV 網址，例如 Dropbox、Google Drive 直連、CDN 等
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+              <input ref={bgmRef} type="file" accept="audio/*" style={{display:'none'}} onChange={onBgmUpload}/>
+              <div style={{display:'flex',gap:8,marginBottom:8}}>
+                <DashBtn onClick={()=>bgmRef.current.click()}>＋ 上傳 BGM</DashBtn>
+                <button onClick={()=>{
+                  const d=copy(data);
+                  d.bgms.push({id:uid('bgm'),name:'新 BGM',url:'',externalUrl:''});
+                  save(d);
+                }} style={{flex:1,padding:8,borderRadius:6,border:'1px dashed #5d8dcc',background:'#f0f6ff',color:'#5d8dcc',fontSize:11,cursor:'pointer',fontFamily:'inherit',fontWeight:500,whiteSpace:'nowrap'}}>＋ 新增外連</button>
+              </div>
+            </>}
+          </div>
+        </div>
+
+        {/* ── CENTER ── */}
+        <div style={{flex:1,display:'flex',flexDirection:'column',overflow:'hidden',background:'#fff',borderRight:'1px solid #dee2e6'}}>
+          <div style={{display:'flex',alignItems:'center',gap:8,padding:'10px 16px',borderBottom:'1px solid #dee2e6',background:'#f8f9fa',flexShrink:0}}>
+            <div style={{flex:1,fontSize:12,color:'#6c757d'}}>
+              {data.chapters.find(c=>c.id===selCh)?.title||'—'} › <span style={{color:'#495057',fontWeight:600}}>{scene?.title||'未選場景'}</span>
+            </div>
+            {scene&&<><Btn sm onClick={()=>addEv(scene.id,'dialog')}>＋ 對話</Btn><Btn sm choice onClick={()=>addEv(scene.id,'choice')}>＋ 分支</Btn></>}
+          </div>
+
+          {scene&&(
+            <div style={{padding:'10px 16px',borderBottom:'1px solid #dee2e6',background:'#fafafa',flexShrink:0}}>
+              <div style={{fontSize:10,color:'#6c757d',fontWeight:600,marginBottom:6}}>場景設定</div>
+              <div style={{display:'flex',gap:12}}>
+                <FG label="預設背景" style={{flex:1}}>
+                  <Sel value={scene.bg||''} onChange={v=>updScene(scene.id,{bg:v})}>
+                    <option value="">（黑色，無背景）</option>
+                    {data.bgs.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}
+                  </Sel>
+                </FG>
+                <FG label="預設 BGM" style={{flex:1}}>
+                  <Sel value={scene.bgm||''} onChange={v=>updScene(scene.id,{bgm:v})}>
+                    <option value="">（無）</option>
+                    {data.bgms.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+                  </Sel>
+                </FG>
+              </div>
+            </div>
+          )}
+
+          <div style={{flex:1,overflowY:'auto',padding:14}}>
+            {!scene?<Empty icon="◇" text="請從左側選擇場景"/>
+              :scene.events.length===0?<Empty icon="✦" text="此場景尚無事件"/>
+              :scene.events.map((ev,evIdx)=>{
+                const sel=selEv===ev.id;const isC=ev.type==='choice';const isDragOver=overIdx===evIdx;
+                return(
+                  <div key={ev.id} draggable onDragStart={()=>onDragStart(evIdx)} onDragOver={e=>onDragOver(e,evIdx)} onDragEnd={onDragEnd} onDrop={()=>onDrop(evIdx)}
+                    onClick={()=>setSelEv(ev.id)}
+                    style={{borderRadius:8,marginBottom:10,cursor:'pointer',overflow:'hidden',position:'relative',
+                      border:`2px solid ${isDragOver?'#7c5dcc':isC?(sel?'#f59e0b':'#fbbf24'):(sel?'#7c5dcc':'#dee2e6')}`,
+                      boxShadow:sel?'0 2px 10px rgba(0,0,0,0.08)':'none',background:isDragOver?'#f0ebff':'#fff',
+                      transition:'border-color 0.15s,background 0.15s'}}>
+                    <button onClick={e=>{e.stopPropagation();delEv(scene.id,ev.id);}}
+                      style={{position:'absolute',top:6,right:6,width:18,height:18,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',zIndex:2,lineHeight:1,padding:0}}>×</button>
+                    <div style={{display:'flex',alignItems:'center',gap:8,padding:'8px 30px 8px 10px',borderBottom:'1px solid #f1f3f5',background:'#f8f9fa'}}>
+                      <span className="drag-handle" style={{fontSize:12,color:'#adb5bd',cursor:'grab',userSelect:'none'}}>⠿</span>
+                      <span style={{fontSize:10,color:'#adb5bd',minWidth:22}}>#{evIdx+1}</span>
+                      <span style={{fontSize:9,padding:'2px 6px',borderRadius:4,fontWeight:600,background:isC?'#fef3c7':'#ede9fe',color:isC?'#d97706':'#7c3aed'}}>{isC?'分支':'對話'}</span>
+                      {!isC&&<span style={{flex:1,fontSize:12,color:'#212529',fontWeight:600}}>{ev.char}</span>}
+                    </div>
+                    <div style={{padding:'10px 12px'}}>
+                      {!isC?(
+                        <div style={{fontSize:12,color:'#495057',lineHeight:1.6}}>「{ev.text}」</div>
+                      ):(
+                        <div>
+                          {ev.choices?.map((c,i)=>{
+                            const nextEv=scene.events.find(e=>e.id===c.nextEventId);
+                            const jumpSc=c.jumpSceneId?data.chapters.flatMap(ch2=>ch2.scenes).find(s=>s.id===c.jumpSceneId):null;
+                            return(
+                            <div key={c.id||i} style={{display:'flex',alignItems:'center',gap:8,padding:'5px 10px',background:'#fffbeb',border:'1px solid #fde68a',borderRadius:4,marginBottom:5}}>
+                              <span style={{fontSize:10,color:'#d97706',minWidth:16,fontWeight:700}}>{String.fromCharCode(65+i)}</span>
+                              <span style={{flex:1,fontSize:11,color:'#495057',fontWeight:500}}>{c.text}</span>
+                              {jumpSc&&<span style={{fontSize:9,color:'#5d8dcc',background:'#e7f1ff',padding:'1px 5px',borderRadius:3,whiteSpace:'nowrap'}}>↗ {jumpSc.title}</span>}
+                              {nextEv&&!jumpSc&&<span style={{fontSize:9,color:'#adb5bd',whiteSpace:'nowrap'}}>↓ #{scene.events.indexOf(nextEv)+1}</span>}
+                            </div>
+                          );})}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            }
+            {scene&&scene.events.length>1&&<div style={{fontSize:10,color:'#adb5bd',textAlign:'center',padding:'4px 0',marginTop:-4}}>⠿ 拖動左側圖示可調整事件順序</div>}
+          </div>
+
+          {event&&scene&&event.type==='dialog'&&(
+            <div style={{borderTop:'1px solid #dee2e6',background:'#fafafa',padding:14,flexShrink:0,maxHeight:300,overflowY:'auto'}}>
+              <div style={{fontSize:10,color:'#6c757d',fontWeight:600,marginBottom:10}}>◆ 編輯對話事件</div>
+              <FG label="台詞" style={{marginBottom:10}}>
+                <textarea value={event.text} onChange={e=>updEv(scene.id,event.id,{text:e.target.value})}
+                  style={{width:'100%',background:'#fff',border:'1px solid #ced4da',borderRadius:6,padding:'7px 10px',fontSize:12,color:'#212529',fontFamily:'inherit',resize:'vertical',minHeight:58,lineHeight:1.5}}/>
+              </FG>
+              <div style={{display:'flex',gap:10,marginBottom:10}}>
+                <FG label="角色" style={{flex:1}}>
+                  <Sel value={event.char} onChange={v=>updEv(scene.id,event.id,{char:v,sprite:''})}>
+                    {data.chars.map(c=><option key={c.id} value={c.name}>{c.name}{c.name===NARRATOR_NAME?' (旁白)':''}</option>)}
+                  </Sel>
+                </FG>
+                <FG label="立繪" style={{flex:1}}>
+                  <Sel value={event.sprite||''} onChange={v=>updEv(scene.id,event.id,{sprite:v})}>
+                    <option value="">（無）</option>
+                    {data.chars.find(c=>c.name===event.char)?.sprites.map(s=><option key={s.id} value={s.id}>{s.name}{s.url?' ✓':''}</option>)}
+                  </Sel>
+                </FG>
+              </div>
+              <div style={{display:'flex',gap:10,alignItems:'flex-end'}}>
+                <FG label="背景" style={{flex:1}}>
+                  <Sel value={event.bg||''} onChange={v=>updEv(scene.id,event.id,{bg:v})}>
+                    <option value="">繼承場景</option>
+                    {data.bgs.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}
+                  </Sel>
+                </FG>
+                <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:4,flexShrink:0}}>
+                  <div style={{fontSize:10,color:'#6c757d',fontWeight:500}}>頭像</div>
+                  <div style={{width:48,height:48,borderRadius:8,overflow:'hidden',border:'1px solid #dee2e6',background:'#f8f9fa',display:'flex',alignItems:'center',justifyContent:'center'}}>
+                    {pvChar?.avatar?<img src={pvChar.avatar} style={{width:'100%',height:'100%',objectFit:'cover',opacity:event.showAvatar===false?0.3:1}}/>:<span style={{fontSize:9,color:'#adb5bd',textAlign:'center',padding:2,lineHeight:1.2}}>無圖片</span>}
+                  </div>
+                  <button onClick={()=>updEv(scene.id,event.id,{showAvatar:event.showAvatar===false})}
+                    style={{fontSize:9,padding:'3px 7px',borderRadius:4,border:'1px solid',
+                      borderColor:event.showAvatar===false?'#dc3545':'#28a745',
+                      background:event.showAvatar===false?'#fff5f5':'#f0fdf4',
+                      color:event.showAvatar===false?'#dc3545':'#28a745',
+                      cursor:'pointer',fontFamily:'inherit',fontWeight:500,whiteSpace:'nowrap'}}>
+                    {event.showAvatar===false?'🙈 隱藏中':'👁 顯示'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* ── RIGHT ── */}
+        <div style={{width:460,flexShrink:0,background:'#f8f9fa',display:'flex',flexDirection:'column',overflow:'hidden'}}>
+          <div style={{padding:'10px 16px',borderBottom:'1px solid #dee2e6',flexShrink:0,display:'flex',alignItems:'center',justifyContent:'space-between'}}>
+            <span style={{fontSize:10,color:'#6c757d',fontWeight:600,letterSpacing:1}}>即時預覽 16:9</span>
+            {event?.type==='dialog'&&!done&&<button onClick={skip} style={{fontSize:10,color:'#7c5dcc',background:'none',border:'1px solid #7c5dcc',borderRadius:4,padding:'2px 8px',cursor:'pointer'}}>跳過動畫</button>}
+          </div>
+          <div style={{padding:14,flexShrink:0}}>
+            <div style={{width:'100%',position:'relative',paddingTop:'56.25%',borderRadius:8,overflow:'hidden',boxShadow:'0 4px 20px rgba(0,0,0,0.18)',background:'#000'}}>
+              <div style={{position:'absolute',top:0,left:0,right:0,bottom:0}}>
+                {curBg?.url?<img src={curBg.url} style={{position:'absolute',top:0,left:0,width:'100%',height:'100%',objectFit:'cover'}}/>:<div style={{position:'absolute',inset:0,background:'#000'}}/>}
+                {event?.type==='dialog'&&pvChar&&(
+                  <div style={{position:'absolute',bottom:0,left:'50%',transform:'translateX(-50%)',height:'calc(100% - 39px)',display:'flex',alignItems:'flex-end',justifyContent:'center',pointerEvents:'none',zIndex:1}}>
+                    {pvSpr?.url
+                      ?<img src={pvSpr.url} style={{width:'auto',height:'100%',maxWidth:180,objectFit:'contain',objectPosition:'bottom center',display:'block'}}/>
+                      :<div style={{width:64,height:90,background:'rgba(255,255,255,0.1)',border:'2px solid '+pvChar.color,borderRadius:'8px 8px 0 0',display:'flex',alignItems:'center',justifyContent:'center',color:pvChar.color,fontSize:18,fontWeight:700}}>{pvChar.name[0]}</div>
+                    }
+                  </div>
+                )}
+                {event?.type==='choice'&&(
+                  <div style={{position:'absolute',top:'50%',left:'50%',transform:'translate(-50%,-50%)',width:'70%',display:'flex',flexDirection:'column',gap:6}}>
+                    {event.choices?.map((c,i)=><ChoiceBtn key={c.id||i} label={String.fromCharCode(65+i)} text={c.text}/>)}
+                  </div>
+                )}
+                {event?.type==='dialog'&&(
+                  <div style={{position:'absolute',bottom:0,left:10,right:10,marginBottom:10,borderRadius:24,overflow:'hidden',height:160,background:'rgba(0,0,0,0.65)',border:'1px solid rgba(255,255,255,0.5)',zIndex:3}}>
+                    <div style={{display:'flex',height:'100%'}}>
+                      {pvChar?.avatar&&event.showAvatar!==false&&event.char!==NARRATOR_NAME&&(
+                        <div style={{width:80,flexShrink:0,overflow:'hidden'}}>
+                          <img src={pvChar.avatar} style={{width:'100%',height:'100%',objectFit:'cover'}}/>
+                        </div>
+                      )}
+                      <div style={{flex:1,padding:'10px 12px',display:'flex',flexDirection:'column'}}>
+                        {/* narrator: no name shown */}
+                        {event.char&&event.char!==NARRATOR_NAME&&(
+                          <div style={{fontSize:11,color:'#ffffff',fontWeight:700,fontFamily:'serif',marginBottom:6,letterSpacing:.5}}>{event.char}</div>
+                        )}
+                        <div style={{fontSize:11,color:'#f0ecff',lineHeight:1.75,letterSpacing:.3,flex:1,overflow:'hidden'}}>
+                          {shown}
+                          {!done&&<span style={{display:'inline-block',width:2,height:'1em',background:'#c4a0ff',marginLeft:1,verticalAlign:'middle',animation:'cursorBlink 0.8s ease-in-out infinite'}}/>}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+          {isChoiceEv&&event&&scene&&(
+            <div style={{flex:1,overflowY:'auto',borderTop:'1px solid #dee2e6',background:'#fff',padding:14}}>
+              <div style={{fontSize:10,color:'#6c757d',fontWeight:600,marginBottom:10}}>◈ 編輯分支事件</div>
+              <div style={{fontSize:10,color:'#adb5bd',marginBottom:10}}>最多 {MAX_CHOICES} 個選項 ｜ 目前 {event.choices?.length||0} 個</div>
+              {event.choices?.map((ch,ci)=>{
+                const label=String.fromCharCode(65+ci);
+                return(
+                  <div key={ch.id||ci} style={{background:'#fafafa',border:'1px solid #dee2e6',borderRadius:8,padding:10,marginBottom:10,position:'relative'}}>
+                    <button onClick={()=>{const choices=(event.choices||[]).filter((_,i)=>i!==ci);updEv(scene.id,event.id,{choices});}}
+                      style={{position:'absolute',top:6,right:6,width:18,height:18,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',lineHeight:1,padding:0}}>×</button>
+                    <div style={{display:'flex',alignItems:'center',gap:8,marginBottom:8}}>
+                      <div style={{width:24,height:24,borderRadius:'50%',background:'#f59e0b',color:'#fff',display:'flex',alignItems:'center',justifyContent:'center',fontSize:11,fontWeight:700,flexShrink:0}}>{label}</div>
+                      <div style={{fontSize:11,fontWeight:600,color:'#495057'}}>選項 {label}</div>
+                    </div>
+                    <FG label="選項文字" style={{marginBottom:8}}>
+                      <input value={ch.text} onChange={e=>{const choices=copy(event.choices);choices[ci]={...choices[ci],text:e.target.value};updEv(scene.id,event.id,{choices});}}
+                        style={{width:'100%',background:'#fff',border:'1px solid #ced4da',borderRadius:6,padding:'7px 10px',fontSize:12,color:'#212529',fontFamily:'inherit'}}/>
+                    </FG>
+                    {/* Jump type selector */}
+                    <FG label="選項選擇後的動作" style={{marginBottom:8}}>
+                      <Sel value={ch.jumpSceneId?'scene':ch.nextEventId?'event':''} onChange={v=>{
+                        const choices=copy(event.choices);
+                        choices[ci]={...choices[ci],
+                          jumpSceneId: v==='scene'?(choices[ci].jumpSceneId||''):'',
+                          nextEventId: v==='event'?(choices[ci].nextEventId||''):''
+                        };
+                        updEv(scene.id,event.id,{choices});
+                      }}>
+                        <option value="">繼續下一個事件（預設）</option>
+                        <option value="scene">↗ 跳轉到其他場景（支線）</option>
+                        <option value="event">↓ 跳轉到同場景指定對話</option>
+                      </Sel>
+                    </FG>
+                    {/* Cross-scene jump - only show when jumpType is 'scene' */}
+                    {(()=>{const jt=ch.jumpSceneId?'scene':ch.nextEventId?'event':''; return jt==='scene'&&(
+                      <FG label="跳轉到哪個場景" style={{marginBottom:0}}>
+                        <Sel value={ch.jumpSceneId||''} onChange={v=>{
+                          const choices=copy(event.choices);
+                          choices[ci]={...choices[ci],jumpSceneId:v};
+                          updEv(scene.id,event.id,{choices});
+                        }}>
+                          <option value="">（選擇目標場景）</option>
+                          {data.chapters.map(chp=>(
+                            <optgroup key={chp.id} label={'📖 '+chp.title}>
+                              {chp.scenes.map(s=>(
+                                <option key={s.id} value={s.id}>{'　▷ '+s.title}</option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </Sel>
+                      </FG>
+                    );})()}
+                    {/* Same-scene event jump - only show when jumpType is 'event' */}
+                    {(()=>{const jt=ch.jumpSceneId?'scene':ch.nextEventId?'event':''; return jt==='event'&&(
+                      <FG label="跳轉到同場景對話" style={{marginBottom:0}}>
+                        <Sel value={ch.nextEventId||''} onChange={v=>{
+                          const choices=copy(event.choices);
+                          choices[ci]={...choices[ci],nextEventId:v};
+                          updEv(scene.id,event.id,{choices});
+                        }}>
+                          <option value="">（選擇對話）</option>
+                          {dialogEvents.map(de=>(
+                            <option key={de.id} value={de.id}>#{scene.events.indexOf(de)+1} — {de.char}：{de.text?.slice(0,20)}{de.text?.length>20?'…':''}</option>
+                          ))}
+                        </Sel>
+                      </FG>
+                    );})()}
+                  </div>
+                );
+              })}
+              {(event.choices?.length||0)<MAX_CHOICES&&(
+                <button onClick={()=>{const choices=[...(event.choices||[]),{id:uid('c'),text:'新選項',jumpSceneId:'',nextEventId:''}];updEv(scene.id,event.id,{choices});}}
+                  style={{width:'100%',padding:'8px',borderRadius:6,border:'1px dashed #f59e0b',background:'#fffbeb',color:'#d97706',fontSize:11,cursor:'pointer',fontFamily:'inherit',fontWeight:600}}>
+                  ＋ 新增選項（{event.choices?.length||0}/{MAX_CHOICES}）
+                </button>
+              )}
+            </div>
+          )}
+          {!isChoiceEv&&<div style={{flex:1,display:'flex',alignItems:'center',justifyContent:'center',color:'#adb5bd',fontSize:10,borderTop:'1px solid #dee2e6'}}>選擇分支事件後，編輯器將顯示在此</div>}
+        </div>
+      </div>
+
+      {/* footer */}
+      <div style={{display:'flex',alignItems:'center',gap:16,padding:'0 16px',height:28,background:'#f8f9fa',borderTop:'1px solid #dee2e6',flexShrink:0,fontSize:10}}>
+        <span style={{color:'#28a745',display:'flex',alignItems:'center',gap:5}}><span style={{width:6,height:6,borderRadius:'50%',background:'#28a745',display:'inline-block'}}/>自動儲存</span>
+        <span style={{color:'#6c757d'}}>章節 {data.chapters.length}</span>
+        <span style={{color:'#6c757d'}}>場景 {data.chapters.reduce((s,c)=>s+c.scenes.length,0)}</span>
+        <span style={{color:'#6c757d'}}>事件 {data.chapters.reduce((s,c)=>s+c.scenes.reduce((ss,sc)=>ss+sc.events.length,0),0)}</span>
+      </div>
+
+      {toast&&<div style={{position:'fixed',bottom:36,right:28,zIndex:200,background:'#fff',border:'1px solid #dee2e6',borderRadius:8,padding:'10px 18px',fontSize:12,color:'#212529',boxShadow:'0 4px 16px rgba(0,0,0,0.13)',fontWeight:500}}>✓ {toast}</div>}
+      {modal&&<CharModal modal={modal} data={data} onUpload={handleCharUpload} onClose={()=>setModal(null)}/>}
+      {mindMapCh&&<MindMap chapter={mindMapCh} allChapters={data.chapters} onClose={()=>setMindMapCh(null)}/>}
+    </div>
+  );
+}
+
+function ChoiceBtn({label,text}){
+  const[hov,setHov]=useState(false);
+  return(
+    <div onMouseEnter={()=>setHov(true)} onMouseLeave={()=>setHov(false)}
+      style={{display:'flex',alignItems:'center',gap:10,padding:'8px 14px',
+        background:hov?'rgba(255,255,255,0.18)':'rgba(0,0,0,0.75)',
+        border:`1px solid ${hov?'rgba(255,255,255,0.6)':'rgba(255,255,255,0.2)'}`,
+        borderRadius:4,cursor:'pointer',transition:'all 0.18s ease',transform:hov?'translateX(4px)':'translateX(0)'}}>
+      <span style={{fontSize:10,color:hov?'#fff':'rgba(255,255,255,0.5)',fontWeight:700,minWidth:18}}>{label}.</span>
+      <span style={{fontSize:12,color:'#fff',fontWeight:500}}>{text}</span>
+    </div>
+  );
+}
+
+/* ══════ buildPlay ══════ */
+function buildPlay(data){
+  const NARRATOR=JSON.stringify(NARRATOR_NAME);
+  const allScenes=data.chapters.flatMap(ch=>ch.scenes);
+  const payload=JSON.stringify({data,allScenes,firstSceneId:allScenes[0]?.id||''});
+  return `<!DOCTYPE html>
+<html lang="zh-Hant"><head>
+<meta charset="UTF-8"><title>${data.chapters[0]?.title||'Visual Novel'}</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;700&family=Noto+Sans+JP:wght@300;400;500;700&display=swap" rel="stylesheet">
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{background:#000;overflow:hidden;font-family:'Noto Sans JP',sans-serif;}
+#g{width:100vw;height:100vh;position:relative;background:#000;}
+@keyframes cursorBlink{0%,100%{opacity:1}50%{opacity:0}}
+.cur{display:inline-block;width:2px;height:1em;background:#c4a0ff;margin-left:2px;vertical-align:middle;animation:cursorBlink 0.8s ease-in-out infinite;}
+.cb{display:flex;align-items:center;gap:14px;padding:12px 20px;background:rgba(0,0,0,0.75);border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#fff;font-size:16px;cursor:pointer;font-family:inherit;font-weight:500;transition:all 0.18s ease;width:100%;text-align:left;margin-bottom:8px;}
+.cb:hover{background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.6);transform:translateX(6px);}
+#gear-menu{position:fixed;top:60px;right:16px;z-index:1000;background:rgba(15,15,25,0.92);border:1px solid rgba(255,255,255,0.18);border-radius:14px;padding:8px;min-width:160px;display:none;box-shadow:0 8px 32px rgba(0,0,0,0.5);}
+#gear-menu.open{display:block;}
+.gear-item{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:8px;color:#fff;font-size:13px;cursor:pointer;font-family:inherit;width:100%;background:transparent;border:none;text-align:left;transition:background 0.15s;}
+.gear-item:hover{background:rgba(255,255,255,0.12);}
+.gear-item .gi{font-size:15px;width:22px;text-align:center;}
+#log-panel{position:fixed;inset:0;z-index:1100;background:rgba(0,0,0,0.88);display:none;flex-direction:column;}
+#log-panel.open{display:flex;}
+#log-inner{flex:1;overflow-y:auto;padding:28px 40px;max-width:860px;margin:0 auto;width:100%;}
+#log-inner .log-line{padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.08);font-size:15px;color:#e8e0ff;line-height:1.7;}
+#log-inner .log-char{font-size:12px;color:#a78bfa;font-weight:700;margin-bottom:3px;font-family:serif;}
+#log-inner .log-narrator{font-style:italic;color:#adb5bd;}
+#log-close{position:absolute;top:16px;right:20px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);color:#fff;width:36px;height:36px;border-radius:50%;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;}
+.auto-badge{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:999;background:rgba(124,93,204,0.85);color:#fff;font-size:11px;padding:4px 14px;border-radius:12px;display:none;pointer-events:none;}
+</style></head><body>
+<div id="g"></div>
+<script>
+const _p=${payload};
+const DATA=_p.data;
+const ALL_SCENES=_p.allScenes;
+const NARRATOR=${NARRATOR};
+let sceneListIdx=0,sc=null,idx=0,playerName=DATA.settings?.defaultPlayerName||'主角';
+let twTimer=null,twDone=false;
+function replaceName(t){return(t||'').replace(/{{player}}/g,playerName);}
+function findEvIdx(id){return sc?sc.events.findIndex(e=>e.id===id):-1;}
+function startTW(text,el){
+  if(twTimer)clearInterval(twTimer);twDone=false;let i=0;
+  twTimer=setInterval(function(){i++;if(el)el.innerHTML=text.slice(0,i)+'<span class=\\"cur\\"></span>';if(i>=text.length){clearInterval(twTimer);twDone=true;if(el)el.innerHTML=text;}},35);
+}
+function skipTW(){
+  if(twTimer)clearInterval(twTimer);twDone=true;
+  const el=document.getElementById('tw-text');
+  const ev=sc?sc.events[idx]:null;
+  if(el&&ev)el.innerHTML=replaceName(ev.text);
+}
+function loadSceneByIdx(li){sceneListIdx=li;sc=ALL_SCENES[li]||null;idx=0;if(!sc){showEnding();return;}render();}
+function next(){
+  if(!twDone&&sc&&sc.events[idx]&&sc.events[idx].type==='dialog'){skipTW();return;}
+  if(!sc)return;
+  if(idx<sc.events.length-1){idx++;render();}
+  else{const n=sceneListIdx+1;if(n<ALL_SCENES.length){loadSceneByIdx(n);}else{showEnding();}}
+}
+function pickChoice(choiceIdx){
+  var ev=sc?sc.events[idx]:null;
+  if(!ev||!ev.choices) return next();
+  var choice=ev.choices[choiceIdx];
+  if(!choice) return next();
+  if(choice.jumpSceneId){
+    var li=ALL_SCENES.findIndex(function(s){return s.id===choice.jumpSceneId;});
+    if(li>=0){loadSceneByIdx(li);return;}
+  }
+  if(choice.nextEventId){
+    var ni=findEvIdx(choice.nextEventId);
+    if(ni>=0){idx=ni;render();return;}
+  }
+  next();
+}
+function restartGame(){loadSceneByIdx(0);}
+function backToStart(){if(DATA.settings&&DATA.settings.askPlayerName){showNameScreen();}else{restartGame();}}
+function showEnding(){
+  document.getElementById('g').innerHTML='<div style=\\"position:absolute;inset:0;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;gap:20px\\"><div style=\\"font-size:28px;letter-spacing:4px;font-family:serif\\">— END —</div><div style=\\"display:flex;gap:16px;margin-top:8px\\"><button onclick=\\"restartGame()\\" style=\\"padding:12px 28px;background:#7c5dcc;color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer;font-family:inherit\\">🔄 重新開始</button><button onclick=\\"backToStart()\\" style=\\"padding:12px 28px;background:rgba(255,255,255,0.1);color:#fff;border:1px solid rgba(255,255,255,0.3);border-radius:8px;font-size:14px;cursor:pointer;font-family:inherit\\">✕ 結束遊戲</button></div></div>';
+}
+function showNameScreen(){
+  document.getElementById('g').innerHTML='<div style=\\"position:absolute;inset:0;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px\\"><div style=\\"font-size:24px;color:#fff;font-family:serif;letter-spacing:2px\\">請輸入你的名字</div><input id=\\"ni\\" value=\\"'+DATA.settings.defaultPlayerName+'\\" style=\\"width:280px;padding:12px 16px;font-size:18px;border:2px solid #7c5dcc;border-radius:8px;background:rgba(255,255,255,0.08);color:#fff;outline:none;text-align:center;font-family:inherit\\"><button onclick=\\"confirmName()\\" style=\\"padding:12px 40px;background:#7c5dcc;color:#fff;border:none;border-radius:8px;font-size:16px;cursor:pointer;font-family:inherit\\">開始遊戲</button></div>';
+  setTimeout(function(){var ni=document.getElementById('ni');if(ni)ni.addEventListener('keydown',function(e){if(e.key==='Enter')confirmName();});},50);
+}
+function confirmName(){var v=document.getElementById('ni');playerName=v?v.value.trim()||DATA.settings.defaultPlayerName||'主角':'主角';loadSceneByIdx(0);}
+var _audio=null;
+var _musicOn=true;
+var _pendingBgmSrc='';
+var _unlocked=false;
+
+function unlockAudio(){
+  if(_unlocked)return;
+  _unlocked=true;
+  if(!_audio){_audio=document.createElement('audio');_audio.loop=true;document.body.appendChild(_audio);}
+  if(_pendingBgmSrc&&_musicOn){
+    _audio.src=_pendingBgmSrc;
+    _audio.play().catch(function(){});
+  }
+}
+
+function playBgm(bgmId){
+  var bgmData=bgmId?DATA.bgms.find(b=>b.id===bgmId):null;
+  var src=bgmData?(bgmData.externalUrl||bgmData.url):'';
+  _pendingBgmSrc=src;
+  if(!_audio){_audio=document.createElement('audio');_audio.loop=true;document.body.appendChild(_audio);}
+  if(!_musicOn)return;
+  if(src){
+    if(_audio.src!==src){
+      _audio.src=src;
+    }
+    if(_unlocked){
+      _audio.play().catch(function(){});
+    }
+  } else {
+    _audio.pause();
+    _audio.src='';
+  }
+}
+
+function toggleMusic(){
+  _musicOn=!_musicOn;
+  var btn=document.getElementById('music-btn');
+  if(_musicOn){
+    btn.textContent='🎵';
+    btn.title='音樂：開啟';
+    if(_pendingBgmSrc&&_audio){
+      _audio.src=_pendingBgmSrc;
+      _audio.play().catch(function(){});
+    }
+  } else {
+    btn.textContent='🔇';
+    btn.title='音樂：關閉';
+    if(_audio){_audio.pause();}
+  }
+}
+
+function render(){
+  if(!sc){showEnding();return;}
+  const ev=sc.events[idx];if(!ev){const n=sceneListIdx+1;if(n<ALL_SCENES.length){loadSceneByIdx(n);}else{showEnding();}return;}
+  const bgId=ev.bg||sc.bg;const bg=bgId?DATA.bgs.find(b=>b.id===bgId):null;
+  const char=DATA.chars.find(c=>c.name===ev.char);
+  const spr=char?char.sprites.find(s=>s.id===ev.sprite):null;
+  // Play BGM
+  const bgmId=ev.bgm||sc.bgm||'';
+  playBgm(bgmId);
+  let h='';
+  if(bg&&bg.url){h+='<img src=\\"'+bg.url+'\\" style=\\"position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover\\">';}
+  if(ev.type==='dialog'&&char&&spr&&spr.url){h+='<div style=\\"position:absolute;bottom:0;left:50%;transform:translateX(-50%);height:650px;display:flex;align-items:flex-end;justify-content:center;z-index:2;pointer-events:none;\\"><img src=\\"'+spr.url+'\\" style=\\"width:auto;height:100%;max-width:600px;object-fit:contain;object-position:bottom center;display:block;\\"></div>';}
+  if(ev.type==='choice'){
+    h+='<div style=\\"position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:55%;display:flex;flex-direction:column;\\">';
+    (ev.choices||[]).forEach(function(choice,i){var lbl=String.fromCharCode(65+i);var idx_=ev.choices.indexOf(choice);h+='<button class=\"cb\" onclick=\"pickChoice('+idx_+')\"><span style=\"font-size:13px;color:rgba(255,255,255,0.5);font-weight:700;min-width:20px\">'+lbl+'.</span><span>'+choice.text+'</span></button>';});
+    h+='</div>';
+  } else {
+    var showAv=ev.showAvatar!==false&&char&&char.avatar&&ev.char!==NARRATOR;
+    h+='<div onclick=\\"next()\\" style=\\"position:absolute;bottom:10px;left:10px;right:10px;height:160px;background:rgba(0,0,0,0.65);border-radius:24px;border:1px solid rgba(255,255,255,0.5);cursor:pointer;display:flex;overflow:hidden;z-index:3;\\">';
+    if(showAv){h+='<div style=\\"width:160px;flex-shrink:0;overflow:hidden\\"><img src=\\"'+char.avatar+'\\" style=\\"width:100%;height:100%;object-fit:cover\\"></div>';}
+    h+='<div style=\\"flex:1;padding:14px 18px;display:flex;flex-direction:column;\\">';
+    if(ev.char&&ev.char!==NARRATOR){h+='<div style=\\"font-size:16px;color:#ffffff;font-weight:700;font-family:serif;margin-bottom:10px;letter-spacing:.5px\\">'+ev.char+'</div>';}
+    h+='<div id=\\"tw-text\\" style=\\"font-size:18px;color:#f0ecff;line-height:1.8;letter-spacing:.3px;\\"></div>';
+    h+='</div></div>';
+  }
+  document.getElementById('g').innerHTML=h;
+  if(ev.type==='dialog'){var el=document.getElementById('tw-text');startTW(replaceName(ev.text),el);}
+}
+document.addEventListener('keydown',function(e){
+  unlockAudio();
+  if(e.key==='Escape')window.close();
+  if(e.key==='Enter'||e.key===' '){e.preventDefault();next();}
+});
+document.addEventListener('click',function(){unlockAudio();},{once:true});
+// Add persistent music toggle button
+var musicBtn=document.createElement('button');
+musicBtn.id='music-btn';
+musicBtn.textContent='🎵';
+musicBtn.title='音樂：開啟';
+musicBtn.onclick=function(e){e.stopPropagation();toggleMusic();};
+musicBtn.style.cssText='position:fixed;top:16px;right:16px;z-index:999;width:44px;height:44px;border-radius:50%;background:rgba(0,0,0,0.55);border:1px solid rgba(255,255,255,0.3);color:#fff;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.2s;';
+musicBtn.onmouseenter=function(){this.style.background='rgba(255,255,255,0.2)';};
+musicBtn.onmouseleave=function(){this.style.background='rgba(0,0,0,0.55)';};
+document.body.appendChild(musicBtn);
+
+// ── Gear button ──
+var gearBtn=document.createElement('button');
+gearBtn.id='gear-btn';
+gearBtn.innerHTML='&#9881;';
+gearBtn.title='選單';
+gearBtn.onclick=function(e){e.stopPropagation();toggleGearMenu();};
+gearBtn.style.cssText='position:fixed;top:16px;right:76px;z-index:999;width:44px;height:44px;border-radius:50%;background:rgba(0,0,0,0.55);border:1px solid rgba(255,255,255,0.3);color:#fff;font-size:20px;cursor:pointer;transition:background 0.2s;display:flex;align-items:center;justify-content:center;';
+gearBtn.onmouseenter=function(){this.style.background='rgba(255,255,255,0.2)';};
+gearBtn.onmouseleave=function(){this.style.background='rgba(0,0,0,0.55)';};
+document.body.appendChild(gearBtn);
+
+// ── Gear menu panel ──
+var gearMenu=document.createElement('div');
+gearMenu.id='gear-menu';
+gearMenu.innerHTML=
+  '<button class="gear-item" onclick="doBack()"><span class="gi">↩</span> Back</button>'+
+  '<button class="gear-item" id="auto-btn" onclick="toggleAuto()"><span class="gi">▶▶</span> Auto</button>'+
+  '<button class="gear-item" onclick="doSkip()"><span class="gi">⏭</span> Skip</button>'+
+  '<button class="gear-item" onclick="openLog()"><span class="gi">📜</span> Log</button>';
+document.body.appendChild(gearMenu);
+document.addEventListener('click',function(){closeGearMenu();});
+gearMenu.addEventListener('click',function(e){e.stopPropagation();});
+
+// ── Auto badge ──
+var autoBadge=document.createElement('div');
+autoBadge.className='auto-badge';
+autoBadge.textContent='AUTO';
+document.body.appendChild(autoBadge);
+
+// ── Log panel ──
+var logPanel=document.createElement('div');
+logPanel.id='log-panel';
+logPanel.innerHTML='<button id="log-close" onclick="closeLog()">×</button><div id="log-inner"><div style="color:#a78bfa;font-size:18px;font-weight:700;margin-bottom:20px;font-family:serif;">對話紀錄</div></div>';
+document.body.appendChild(logPanel);
+
+// ── State ──
+var _gearOpen=false;
+var _autoMode=false;
+var _autoTimer=null;
+var _dialogLog=[];
+var NARRATOR_CHAR='旁白';
+
+function toggleGearMenu(){_gearOpen=!_gearOpen;gearMenu.className=_gearOpen?'open':'';}
+function closeGearMenu(){_gearOpen=false;gearMenu.className='';}
+
+function doBack(){
+  closeGearMenu();
+  stopAuto();
+  if(DATA.settings&&DATA.settings.askPlayerName){showNameScreen();}else{restartGame();}
+}
+
+function toggleAuto(){
+  _autoMode=!_autoMode;
+  var ab=document.getElementById('auto-btn');
+  if(_autoMode){
+    if(ab){ab.style.color='#a78bfa';ab.style.fontWeight='700';}
+    autoBadge.style.display='block';
+    closeGearMenu();
+    scheduleAuto();
+  } else {
+    stopAuto();
+  }
+}
+
+function stopAuto(){
+  _autoMode=false;
+  if(_autoTimer){clearTimeout(_autoTimer);_autoTimer=null;}
+  autoBadge.style.display='none';
+  var ab=document.getElementById('auto-btn');
+  if(ab){ab.style.color='';ab.style.fontWeight='';}
+}
+
+function scheduleAuto(){
+  if(!_autoMode)return;
+  if(_autoTimer){clearTimeout(_autoTimer);_autoTimer=null;}
+  // Wait for typewriter to finish, then wait extra 1.5s, then advance
+  function checkAndAdvance(){
+    if(!_autoMode)return;
+    if(twDone){
+      _autoTimer=setTimeout(function(){
+        if(!_autoMode)return;
+        next();
+        // next() calls render() which calls scheduleAuto() again via hook
+      },1500);
+    } else {
+      // Typewriter still going, check again in 300ms
+      _autoTimer=setTimeout(checkAndAdvance,300);
+    }
+  }
+  checkAndAdvance();
+}
+
+function doSkip(){
+  closeGearMenu();
+  stopAuto();
+  // Skip to next scene (next chapter)
+  var nextLi=sceneListIdx+1;
+  if(nextLi<ALL_SCENES.length){loadSceneByIdx(nextLi);}else{showEnding();}
+}
+
+function openLog(){
+  closeGearMenu();
+  var inner=document.getElementById('log-inner');
+  // Remove old entries except header
+  while(inner.children.length>1){inner.removeChild(inner.lastChild);}
+  if(_dialogLog.length===0){
+    var empty=document.createElement('div');
+    empty.style.cssText='color:#6c757d;font-size:13px;margin-top:20px;';
+    empty.textContent='尚無對話紀錄';
+    inner.appendChild(empty);
+  } else {
+    _dialogLog.forEach(function(entry){
+      var div=document.createElement('div');
+      div.className='log-line';
+      if(entry.char&&entry.char!==NARRATOR_CHAR){
+        var charDiv=document.createElement('div');
+        charDiv.className='log-char';
+        charDiv.textContent=entry.char;
+        div.appendChild(charDiv);
+      }
+      var textDiv=document.createElement('div');
+      textDiv.className=entry.char===NARRATOR_CHAR?'log-narrator':'';
+      textDiv.textContent=entry.text;
+      div.appendChild(textDiv);
+      inner.appendChild(div);
+    });
+    // Scroll to bottom
+    setTimeout(function(){inner.scrollTop=inner.scrollHeight;},50);
+  }
+  logPanel.className='open';
+}
+
+function closeLog(){
+  logPanel.className='';
+}
+
+// Override next() - do NOT stop auto when advancing
+var _origNext=next;
+next=function(){
+  if(_autoTimer){clearTimeout(_autoTimer);_autoTimer=null;}
+  _origNext();
+};
+
+// Hook render to record dialog log and schedule auto advancement
+var _origRender=render;
+render=function(){
+  _origRender();
+  var ev=sc?sc.events[idx]:null;
+  if(ev&&ev.type==='dialog'){
+    _dialogLog.push({char:ev.char||'',text:ev.text||''});
+  }
+  if(_autoMode){
+    scheduleAuto();
+  }
+};
+
+if(DATA.settings&&DATA.settings.askPlayerName){showNameScreen();}else{loadSceneByIdx(0);}
+<\/script></body></html>`;
+}
+
+function CharModal({modal,data,onUpload,onClose}){
+  const ref=useRef();const char=data.chars.find(c=>c.id===modal.charId);
+  const handle=async e=>{const f=e.target.files?.[0];if(!f)return;await onUpload(f,modal.type,modal.charId);};
+  return(
+    <div onClick={onClose} style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.45)',display:'flex',alignItems:'center',justifyContent:'center',zIndex:400}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:'#fff',borderRadius:12,padding:24,minWidth:360,boxShadow:'0 8px 32px rgba(0,0,0,0.18)'}}>
+        <h3 style={{fontSize:16,fontWeight:600,marginBottom:6,color:'#212529'}}>{modal.type==='avatar'?'📷 上傳頭像':'🖼 上傳立繪'}{char?' — '+char.name:''}</h3>
+        <p style={{fontSize:12,color:'#6c757d',marginBottom:20}}>{modal.type==='avatar'?'正方形圖片最佳，顯示於對話框左側。':'可上傳多張不同表情立繪。'}</p>
+        <input ref={ref} type="file" accept="image/*" style={{display:'none'}} onChange={handle}/>
+        <div style={{display:'flex',gap:10}}>
+          <Btn onClick={onClose}>取消</Btn>
+          <Btn style={{flex:1,background:'#7c5dcc',color:'#fff',border:'1px solid #7c5dcc'}} onClick={()=>ref.current.click()}>選擇圖片</Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+function Btn({children,sm,danger,play,choice,onClick,style}){const t=danger?{bc:'#dc3545',bg:'#fff5f5',c:'#dc3545'}:play?{bc:'#28a745',bg:'#f0fdf4',c:'#28a745'}:choice?{bc:'#f59e0b',bg:'#fffbeb',c:'#d97706'}:{bc:'#7c5dcc',bg:'#faf5ff',c:'#7c5dcc'};return<button onClick={onClick} style={{padding:sm?'5px 10px':'8px 16px',borderRadius:6,fontSize:sm?10:12,border:'1px solid '+t.bc,background:t.bg,color:t.c,cursor:'pointer',fontFamily:'inherit',fontWeight:500,...style}}>{children}</button>;}
+function TabBtn({children,active,onClick}){return<button onClick={onClick} style={{flex:1,padding:'9px 4px',fontSize:10,cursor:'pointer',fontFamily:'inherit',fontWeight:active?600:400,color:active?'#7c5dcc':'#6c757d',border:'none',borderBottom:active?'2px solid #7c5dcc':'2px solid transparent',background:active?'#fff':'transparent'}}>{children}</button>;}
+function DashBtn({children,onClick}){return<button onClick={onClick} style={{width:'100%',padding:8,borderRadius:6,border:'1px dashed #7c5dcc',background:'#faf5ff',color:'#7c5dcc',fontSize:11,cursor:'pointer',fontFamily:'inherit',fontWeight:500}}>{children}</button>;}
+function Sel({value,onChange,children,style}){return<select value={value} onChange={e=>onChange(e.target.value)} style={{width:'100%',background:'#fff',border:'1px solid #ced4da',borderRadius:6,padding:'6px 8px',fontSize:11,color:'#212529',fontFamily:'inherit',...style}}>{children}</select>;}
+function FG({label,children,style}){return<div style={style}><div style={{fontSize:10,color:'#6c757d',marginBottom:4,fontWeight:500}}>{label}</div>{children}</div>;}
+function Empty({icon,text}){return<div style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',height:'100%',color:'#adb5bd',gap:12,paddingTop:60}}><div style={{fontSize:30,opacity:.3}}>{icon}</div><div style={{fontSize:13}}>{text}</div></div>;}
+
+ReactDOM.createRoot(document.getElementById('app')).render(<App/>);
+</script>
+</body>
+</html>
