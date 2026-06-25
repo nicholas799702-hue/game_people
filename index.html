@@ -3,10 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RPG Visual Novel Editor v1.2.0</title>
-<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<title>RPG Visual Novel Editor v1.2.5</title>
+<script src="https://unpkg.com/react@18.2.0/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.23.5/babel.min.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;700&family=Noto+Sans+JP:wght@300;400;500;700&display=swap" rel="stylesheet">
 <style>
 * { box-sizing: border-box; }
@@ -40,8 +40,8 @@ const INIT = {
         { id:'e2', type:'dialog', char:'真', text:'今天的天氣真差……', sprite:'', bg:'', showAvatar:true },
         { id:'e3', type:'dialog', char:'小葵', text:'等等！你的傘……要不要一起撐？', sprite:'', bg:'', showAvatar:true },
         { id:'e4', type:'choice', choices:[
-          { id:'c1', text:'點頭接受', jumpSceneId:'', nextEventId:'e5' },
-          { id:'c2', text:'婉拒，自己淋雨', jumpSceneId:'', nextEventId:'' }
+          { id:'c1', text:'點頭接受', jumpType:'continue', jumpSceneId:'', nextEventId:'e5' },
+          { id:'c2', text:'婉拒，自己淋雨', jumpType:'continue', jumpSceneId:'', nextEventId:'' }
         ]},
         { id:'e5', type:'dialog', char:'小葵', text:'謝謝你願意和我一起走……', sprite:'', bg:'', showAvatar:true }
       ]}
@@ -328,8 +328,10 @@ function App(){
     for(const ch of d.chapters){const sc=ch.scenes.find(s=>s.id===scId);if(sc){
       if(type==='dialog'){
         sc.events.push({id,type:'dialog',char:d.chars[0]?.name||NARRATOR_NAME,text:'（新台詞）',sprite:'',bg:'',showAvatar:true});
+      } else if(type==='end'){
+        sc.events.push({id,type:'end'});
       } else {
-        sc.events.push({id,type:'choice',choices:[{id:uid('c'),text:'選項 A',jumpSceneId:'',nextEventId:''},{id:uid('c'),text:'選項 B',jumpSceneId:'',nextEventId:''}]});
+        sc.events.push({id,type:'choice',choices:[{id:uid('c'),text:'選項 A',jumpType:'continue',jumpSceneId:'',nextEventId:''},{id:uid('c'),text:'選項 B',jumpType:'continue',jumpSceneId:'',nextEventId:''}]});
       }
       setSelEv(id);break;
     }}save(d);
@@ -347,7 +349,8 @@ function App(){
     const ch=d.chapters.find(x=>x.id===chId);
     if(!ch) return;
     const id=uid('sc');
-    ch.scenes.push({id,title:'新支線場景',bg:'',bgm:'',events:[]});
+    const branchLetter=String.fromCharCode(64+ch.scenes.length); // A, B, C...
+    ch.scenes.push({id,title:'支線'+branchLetter,bg:'',bgm:'',events:[]});
     save(d);
     setSelCh(chId);
     setSelSc(id);
@@ -422,7 +425,7 @@ function App(){
         <div style={{display:'flex',alignItems:'center',gap:12}}>
           <span style={{color:'#7c5dcc',fontSize:12}}>◆</span>
           <span className="serif" style={{fontSize:14,color:'#495057',letterSpacing:2,fontWeight:500}}>RPG VISUAL NOVEL EDITOR</span>
-          <span style={{fontSize:10,color:'#adb5bd'}}>v1.2.0</span>
+          <span style={{fontSize:10,color:'#adb5bd'}}>v1.2.5</span>
         </div>
         <div style={{display:'flex',gap:8}}>
           <Btn play onClick={openPlay}>▶ 播放測試</Btn>
@@ -503,25 +506,65 @@ function App(){
                           onChange={e=>updateChapterBranch(ch.id,e.target.value)}
                           style={{width:'100%',border:'1px solid #ced4da',borderRadius:5,padding:'4px 8px',fontSize:10,color:'#495057',fontFamily:'inherit',background:'#fafafa'}}/>
                       </div>
-                      {/* Scenes */}
-                      {ch.scenes.map((sc,scIdx)=>(
-                        <div key={sc.id}
-                          style={{display:'flex',alignItems:'center',gap:6,padding:'4px 6px',marginBottom:3,borderRadius:4,fontSize:11,cursor:'pointer',
-                            background:selSc===sc.id?'#e7f1ff':'transparent',
-                            border:selSc===sc.id?'1px solid #b8d4ff':'1px solid transparent'}}>
-                          <span style={{fontSize:8,color:'#adb5bd',flexShrink:0}}>—</span>
-                          <div onClick={()=>{setSelSc(sc.id);setSelCh(ch.id);}} style={{flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',color:selSc===sc.id?'#3b6bc9':'#6c757d',fontWeight:selSc===sc.id?600:400}}>
-                            {sc.title}
-                          </div>
-                          <span style={{fontSize:9,color:'#adb5bd',flexShrink:0}}>{sc.events.length}</span>
-                          <button onClick={e=>{e.stopPropagation();delScene(ch.id,sc.id);}}
-                            style={{width:16,height:16,borderRadius:'50%',border:'1px solid #dc3545',background:'#fff5f5',color:'#dc3545',fontSize:9,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0,lineHeight:1,padding:0}}>×</button>
+                      {/* Scene tabs: 主線 + 支線A/B/C/D */}
+                      <div style={{marginTop:4}}>
+                        {/* Tab row */}
+                        <div style={{display:'flex',flexWrap:'wrap',gap:3,marginBottom:4}}>
+                          {ch.scenes.map((sc,scIdx)=>(
+                            <div key={sc.id} style={{display:'flex',alignItems:'center',gap:0,
+                              background:selSc===sc.id?'#7c5dcc':'#f0f0f0',
+                              borderRadius:5,overflow:'hidden',
+                              border:selSc===sc.id?'1px solid #7c5dcc':'1px solid #dee2e6',
+                              flexShrink:0}}>
+                              <button
+                                onClick={()=>{setSelSc(sc.id);setSelCh(ch.id);}}
+                                style={{padding:'3px 8px',fontSize:10,fontWeight:selSc===sc.id?700:400,
+                                  color:selSc===sc.id?'#fff':'#495057',
+                                  background:'transparent',border:'none',cursor:'pointer',
+                                  fontFamily:'inherit',whiteSpace:'nowrap',maxWidth:80,
+                                  overflow:'hidden',textOverflow:'ellipsis'}}>
+                                {scIdx===0?'主線':sc.title||`支線${String.fromCharCode(64+scIdx)}`}
+                              </button>
+                              {scIdx>0&&(
+                                <button onClick={e=>{e.stopPropagation();delScene(ch.id,sc.id);}}
+                                  style={{padding:'3px 4px',fontSize:9,
+                                    color:selSc===sc.id?'rgba(255,255,255,0.7)':'#adb5bd',
+                                    background:'transparent',border:'none',
+                                    borderLeft:selSc===sc.id?'1px solid rgba(255,255,255,0.3)':'1px solid #dee2e6',
+                                    cursor:'pointer',lineHeight:1}}>×</button>
+                              )}
+                            </div>
+                          ))}
+                          {/* Add branch tab */}
+                          {ch.scenes.length<6&&(
+                            <button onClick={()=>addScene(ch.id)}
+                              style={{padding:'3px 8px',fontSize:10,
+                                background:'transparent',border:'1px dashed #5d8dcc',
+                                borderRadius:5,color:'#5d8dcc',cursor:'pointer',
+                                fontFamily:'inherit',whiteSpace:'nowrap'}}>
+                              ＋ 支線
+                            </button>
+                          )}
                         </div>
-                      ))}
-                      <button onClick={()=>addScene(ch.id)}
-                        style={{width:'100%',padding:'4px 8px',marginTop:4,borderRadius:4,border:'1px dashed #5d8dcc',background:'#f0f6ff',color:'#5d8dcc',fontSize:10,cursor:'pointer',fontFamily:'inherit',fontWeight:500}}>
-                        ＋ 新增支線場景
-                      </button>
+                        {/* Active scene info */}
+                        {ch.scenes.map((sc,scIdx)=>selSc===sc.id&&(
+                          <div key={sc.id} style={{padding:'6px 8px',background:'#fafafa',borderRadius:5,border:'1px solid #dee2e6'}}>
+                            {/* Editable scene title (for branches) */}
+                            {scIdx>0&&(
+                              <div style={{display:'flex',alignItems:'center',gap:4,marginBottom:4}}>
+                                <span style={{fontSize:9,color:'#adb5bd'}}>名稱</span>
+                                <input value={sc.title}
+                                  onChange={e=>renameScene(ch.id,sc.id,e.target.value)}
+                                  style={{flex:1,border:'none',borderBottom:'1px solid #dee2e6',fontSize:10,color:'#495057',background:'transparent',outline:'none',padding:'1px 2px'}}/>
+                              </div>
+                            )}
+                            <div style={{fontSize:9,color:'#6c757d',display:'flex',justifyContent:'space-between'}}>
+                              <span>{scIdx===0?'主線劇情':'支線劇情'}</span>
+                              <span>{sc.events.length} 個事件</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -680,9 +723,16 @@ function App(){
         <div style={{flex:1,display:'flex',flexDirection:'column',overflow:'hidden',background:'#fff',borderRight:'1px solid #dee2e6'}}>
           <div style={{display:'flex',alignItems:'center',gap:8,padding:'10px 16px',borderBottom:'1px solid #dee2e6',background:'#f8f9fa',flexShrink:0}}>
             <div style={{flex:1,fontSize:12,color:'#6c757d'}}>
-              {data.chapters.find(c=>c.id===selCh)?.title||'—'} › <span style={{color:'#495057',fontWeight:600}}>{scene?.title||'未選場景'}</span>
+              {(()=>{
+              const curCh=data.chapters.find(c=>c.id===selCh);
+              const scIdx=curCh?.scenes.findIndex(s=>s.id===selSc)??-1;
+              const label=scIdx===0?'主線':scIdx>0?(scene?.title||`支線${String.fromCharCode(64+scIdx)}`):'未選';
+              return <>{curCh?.title||'—'} › <span style={{color:'#495057',fontWeight:600}}>{label}</span>
+                {scIdx>0&&<span style={{marginLeft:6,fontSize:9,padding:'2px 6px',background:'#fce7f3',color:'#9d174d',borderRadius:10,fontWeight:600}}>支線</span>}
+              </>;
+            })()}
             </div>
-            {scene&&<><Btn sm onClick={()=>addEv(scene.id,'dialog')}>＋ 對話</Btn><Btn sm choice onClick={()=>addEv(scene.id,'choice')}>＋ 分支</Btn></>}
+            {scene&&<><Btn sm onClick={()=>addEv(scene.id,'dialog')}>＋ 對話</Btn><Btn sm choice onClick={()=>addEv(scene.id,'choice')}>＋ 分支</Btn><Btn sm danger onClick={()=>addEv(scene.id,'end')}>■ 結束</Btn></>}
           </div>
 
           {scene&&(
@@ -714,7 +764,7 @@ function App(){
                   <div key={ev.id} draggable onDragStart={()=>onDragStart(evIdx)} onDragOver={e=>onDragOver(e,evIdx)} onDragEnd={onDragEnd} onDrop={()=>onDrop(evIdx)}
                     onClick={()=>setSelEv(ev.id)}
                     style={{borderRadius:8,marginBottom:10,cursor:'pointer',overflow:'hidden',position:'relative',
-                      border:`2px solid ${isDragOver?'#7c5dcc':isC?(sel?'#f59e0b':'#fbbf24'):(sel?'#7c5dcc':'#dee2e6')}`,
+                      border:`2px solid ${isDragOver?'#7c5dcc':ev.type==='end'?(sel?'#dc3545':'#fca5a5'):isC?(sel?'#f59e0b':'#fbbf24'):(sel?'#7c5dcc':'#dee2e6')}`,
                       boxShadow:sel?'0 2px 10px rgba(0,0,0,0.08)':'none',background:isDragOver?'#f0ebff':'#fff',
                       transition:'border-color 0.15s,background 0.15s'}}>
                     <button onClick={e=>{e.stopPropagation();delEv(scene.id,ev.id);}}
@@ -722,17 +772,26 @@ function App(){
                     <div style={{display:'flex',alignItems:'center',gap:8,padding:'8px 30px 8px 10px',borderBottom:'1px solid #f1f3f5',background:'#f8f9fa'}}>
                       <span className="drag-handle" style={{fontSize:12,color:'#adb5bd',cursor:'grab',userSelect:'none'}}>⠿</span>
                       <span style={{fontSize:10,color:'#adb5bd',minWidth:22}}>#{evIdx+1}</span>
-                      <span style={{fontSize:9,padding:'2px 6px',borderRadius:4,fontWeight:600,background:isC?'#fef3c7':'#ede9fe',color:isC?'#d97706':'#7c3aed'}}>{isC?'分支':'對話'}</span>
-                      {!isC&&<span style={{flex:1,fontSize:12,color:'#212529',fontWeight:600}}>{ev.char}</span>}
+                      <span style={{fontSize:9,padding:'2px 6px',borderRadius:4,fontWeight:600,
+                        background:ev.type==='end'?'#fff0f0':isC?'#fef3c7':'#ede9fe',
+                        color:ev.type==='end'?'#dc3545':isC?'#d97706':'#7c3aed'}}>
+                        {ev.type==='end'?'結束':isC?'分支':'對話'}
+                      </span>
+                      {!isC&&ev.type!=='end'&&<span style={{flex:1,fontSize:12,color:'#212529',fontWeight:600}}>{ev.char}</span>}
                     </div>
                     <div style={{padding:'10px 12px'}}>
-                      {!isC?(
+                      {ev.type==='end'?(
+                        <div style={{display:'flex',alignItems:'center',gap:8,color:'#dc3545'}}>
+                          <span style={{fontSize:14}}>■</span>
+                          <span style={{fontSize:12,fontWeight:600}}>END — 此處結束遊戲</span>
+                        </div>
+                      ):!isC?(
                         <div style={{fontSize:12,color:'#495057',lineHeight:1.6}}>「{ev.text}」</div>
                       ):(
                         <div>
                           {ev.choices?.map((c,i)=>{
                             const nextEv=scene.events.find(e=>e.id===c.nextEventId);
-                            const jumpSc=c.jumpSceneId?data.chapters.flatMap(ch2=>ch2.scenes).find(s=>s.id===c.jumpSceneId):null;
+                            const jumpSc=(c.jumpType==='scene'&&c.jumpSceneId)?data.chapters.flatMap(ch2=>ch2.scenes).find(s=>s.id===c.jumpSceneId):null;
                             return(
                             <div key={c.id||i} style={{display:'flex',alignItems:'center',gap:8,padding:'5px 10px',background:'#fffbeb',border:'1px solid #fde68a',borderRadius:4,marginBottom:5}}>
                               <span style={{fontSize:10,color:'#d97706',minWidth:16,fontWeight:700}}>{String.fromCharCode(65+i)}</span>
@@ -862,60 +921,71 @@ function App(){
                       <input value={ch.text} onChange={e=>{const choices=copy(event.choices);choices[ci]={...choices[ci],text:e.target.value};updEv(scene.id,event.id,{choices});}}
                         style={{width:'100%',background:'#fff',border:'1px solid #ced4da',borderRadius:6,padding:'7px 10px',fontSize:12,color:'#212529',fontFamily:'inherit'}}/>
                     </FG>
-                    {/* Jump type selector */}
-                    <FG label="選項選擇後的動作" style={{marginBottom:8}}>
-                      <Sel value={ch.jumpSceneId?'scene':ch.nextEventId?'event':''} onChange={v=>{
-                        const choices=copy(event.choices);
-                        choices[ci]={...choices[ci],
-                          jumpSceneId: v==='scene'?(choices[ci].jumpSceneId||''):'',
-                          nextEventId: v==='event'?(choices[ci].nextEventId||''):''
-                        };
-                        updEv(scene.id,event.id,{choices});
-                      }}>
-                        <option value="">繼續下一個事件（預設）</option>
-                        <option value="scene">↗ 跳轉到其他場景（支線）</option>
-                        <option value="event">↓ 跳轉到同場景指定對話</option>
-                      </Sel>
-                    </FG>
-                    {/* Cross-scene jump - only show when jumpType is 'scene' */}
-                    {(()=>{const jt=ch.jumpSceneId?'scene':ch.nextEventId?'event':''; return jt==='scene'&&(
-                      <FG label="跳轉到哪個場景" style={{marginBottom:0}}>
+                    {/* ── 選項動作：A.跳轉支線 / B.繼續此頁對話 ── */}
+                    <div style={{marginBottom:8}}>
+                      <div style={{fontSize:10,color:'#6c757d',fontWeight:500,marginBottom:6}}>選擇後的動作</div>
+                      <div style={{display:'flex',gap:6}}>
+                        {/* A: 跳轉到支線 */}
+                        <button onClick={()=>{
+                          const choices=copy(event.choices);
+                          choices[ci]={...choices[ci],jumpType:'scene',nextEventId:''};
+                          updEv(scene.id,event.id,{choices});
+                        }} style={{flex:1,padding:'8px 4px',borderRadius:6,fontSize:11,fontWeight:600,cursor:'pointer',fontFamily:'inherit',
+                          border: (ch.jumpType==='scene')?'2px solid #5d8dcc':'1px solid #dee2e6',
+                          background: (ch.jumpType==='scene')?'#e7f1ff':'#f8f9fa',
+                          color: (ch.jumpType==='scene')?'#3b6bc9':'#6c757d'}}>
+                          A<br/><span style={{fontSize:9,fontWeight:400}}>轉跳支線</span>
+                        </button>
+                        {/* B: 繼續此頁對話 */}
+                        <button onClick={()=>{
+                          const choices=copy(event.choices);
+                          choices[ci]={...choices[ci],jumpType:'continue',jumpSceneId:'',nextEventId:''};
+                          updEv(scene.id,event.id,{choices});
+                        }} style={{flex:1,padding:'8px 4px',borderRadius:6,fontSize:11,fontWeight:600,cursor:'pointer',fontFamily:'inherit',
+                          border: (ch.jumpType==='continue'||!ch.jumpType)?'2px solid #28a745':'1px solid #dee2e6',
+                          background: (ch.jumpType==='continue'||!ch.jumpType)?'#f0fdf4':'#f8f9fa',
+                          color: (ch.jumpType==='continue'||!ch.jumpType)?'#166534':'#6c757d'}}>
+                          B<br/><span style={{fontSize:9,fontWeight:400}}>繼續對話</span>
+                        </button>
+                      </div>
+                    </div>
+                    {/* A 選中：顯示支線選擇器 */}
+                    {ch.jumpType==='scene'&&(
+                      <FG label="跳轉到哪個支線 / 場景" style={{marginBottom:0}}>
                         <Sel value={ch.jumpSceneId||''} onChange={v=>{
                           const choices=copy(event.choices);
                           choices[ci]={...choices[ci],jumpSceneId:v};
                           updEv(scene.id,event.id,{choices});
                         }}>
                           <option value="">（選擇目標場景）</option>
-                          {data.chapters.map(chp=>(
-                            <optgroup key={chp.id} label={'📖 '+chp.title}>
-                              {chp.scenes.map(s=>(
-                                <option key={s.id} value={s.id}>{'　▷ '+s.title}</option>
-                              ))}
-                            </optgroup>
-                          ))}
+                          {data.chapters.map((chp,chpIdx)=>{
+                            const scenesExcludeCurrent=chp.scenes.filter(s=>s.id!==scene.id);
+                            if(scenesExcludeCurrent.length===0) return null;
+                            const isCurCh=chp.scenes.some(s=>s.id===scene.id);
+                            return(
+                              <optgroup key={chp.id} label={(isCurCh?'🔀 ':'📖 ')+chp.title}>
+                                {scenesExcludeCurrent.map((s,si)=>{
+                                  const origIdx=chp.scenes.indexOf(s);
+                                  const scLabel=origIdx===0?'主線':(s.title||`支線${String.fromCharCode(64+origIdx)}`);
+                                  return <option key={s.id} value={s.id}>{scLabel}　({s.events.length} 個事件)</option>;
+                                })}
+                              </optgroup>
+                            );
+                          })}
                         </Sel>
+                        {ch.jumpSceneId&&(()=>{
+                          const tgt=data.chapters.flatMap(x=>x.scenes).find(s=>s.id===ch.jumpSceneId);
+                          return tgt?<div style={{marginTop:4,fontSize:9,color:'#5d8dcc',background:'#e7f1ff',padding:'3px 8px',borderRadius:4}}>
+                            ↗ 跳轉到：{tgt.title}（{tgt.events.length} 個事件）
+                          </div>:null;
+                        })()}
                       </FG>
-                    );})()}
-                    {/* Same-scene event jump - only show when jumpType is 'event' */}
-                    {(()=>{const jt=ch.jumpSceneId?'scene':ch.nextEventId?'event':''; return jt==='event'&&(
-                      <FG label="跳轉到同場景對話" style={{marginBottom:0}}>
-                        <Sel value={ch.nextEventId||''} onChange={v=>{
-                          const choices=copy(event.choices);
-                          choices[ci]={...choices[ci],nextEventId:v};
-                          updEv(scene.id,event.id,{choices});
-                        }}>
-                          <option value="">（選擇對話）</option>
-                          {dialogEvents.map(de=>(
-                            <option key={de.id} value={de.id}>#{scene.events.indexOf(de)+1} — {de.char}：{de.text?.slice(0,20)}{de.text?.length>20?'…':''}</option>
-                          ))}
-                        </Sel>
-                      </FG>
-                    );})()}
+                    )}
                   </div>
                 );
               })}
               {(event.choices?.length||0)<MAX_CHOICES&&(
-                <button onClick={()=>{const choices=[...(event.choices||[]),{id:uid('c'),text:'新選項',jumpSceneId:'',nextEventId:''}];updEv(scene.id,event.id,{choices});}}
+                <button onClick={()=>{const choices=[...(event.choices||[]),{id:uid('c'),text:'新選項',jumpType:'continue',jumpSceneId:'',nextEventId:''}];updEv(scene.id,event.id,{choices});}}
                   style={{width:'100%',padding:'8px',borderRadius:6,border:'1px dashed #f59e0b',background:'#fffbeb',color:'#d97706',fontSize:11,cursor:'pointer',fontFamily:'inherit',fontWeight:600}}>
                   ＋ 新增選項（{event.choices?.length||0}/{MAX_CHOICES}）
                 </button>
@@ -958,16 +1028,22 @@ function ChoiceBtn({label,text}){
 /* ══════ buildPlay ══════ */
 function buildPlay(data){
   const NARRATOR=JSON.stringify(NARRATOR_NAME);
-  const allScenes=data.chapters.flatMap(ch=>ch.scenes);
+  // Tag each scene: _isBranch=true if it's not the first scene in its chapter
+  const allScenes=data.chapters.flatMap(ch=>
+    ch.scenes.map((sc,si)=>({...sc, _isBranch: si>0}))
+  );
   const payload=JSON.stringify({data,allScenes,firstSceneId:allScenes[0]?.id||''});
   return `<!DOCTYPE html>
 <html lang="zh-Hant"><head>
 <meta charset="UTF-8"><title>${data.chapters[0]?.title||'Visual Novel'}</title>
-<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;700&family=Noto+Sans+JP:wght@300;400;500;700&display=swap" rel="stylesheet">
+
 <style>
 *{margin:0;padding:0;box-sizing:border-box;}
-body{background:#000;overflow:hidden;font-family:'Noto Sans JP',sans-serif;}
-#g{width:100vw;height:100vh;position:relative;background:#000;}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:'Noto Sans JP',sans-serif;}
+body{display:flex;align-items:center;justify-content:center;}
+#g{width:1360px;height:765px;position:relative;background:#000;flex-shrink:0;
+   transform-origin:center center;}
+/* JS will set transform:scale() based on viewport */
 @keyframes cursorBlink{0%,100%{opacity:1}50%{opacity:0}}
 .cur{display:inline-block;width:2px;height:1em;background:#c4a0ff;margin-left:2px;vertical-align:middle;animation:cursorBlink 0.8s ease-in-out infinite;}
 .cb{display:flex;align-items:center;gap:14px;padding:12px 20px;background:rgba(0,0,0,0.75);border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#fff;font-size:16px;cursor:pointer;font-family:inherit;font-weight:500;transition:all 0.18s ease;width:100%;text-align:left;margin-bottom:8px;}
@@ -1011,21 +1087,29 @@ function next(){
   if(!twDone&&sc&&sc.events[idx]&&sc.events[idx].type==='dialog'){skipTW();return;}
   if(!sc)return;
   if(idx<sc.events.length-1){idx++;render();}
-  else{const n=sceneListIdx+1;if(n<ALL_SCENES.length){loadSceneByIdx(n);}else{showEnding();}}
+  else{
+    // Branches (sceneIdx>0 within chapter) end at showEnding, not auto-advance
+    if(sc._isBranch){showEnding();return;}
+    const n=sceneListIdx+1;
+    if(n<ALL_SCENES.length){loadSceneByIdx(n);}else{showEnding();}
+  }
 }
 function pickChoice(choiceIdx){
   var ev=sc?sc.events[idx]:null;
   if(!ev||!ev.choices) return next();
   var choice=ev.choices[choiceIdx];
   if(!choice) return next();
-  if(choice.jumpSceneId){
+  // jumpType='scene': jump to another scene/branch
+  if(choice.jumpType==='scene'&&choice.jumpSceneId){
     var li=ALL_SCENES.findIndex(function(s){return s.id===choice.jumpSceneId;});
     if(li>=0){loadSceneByIdx(li);return;}
   }
+  // jumpType='continue' or legacy nextEventId
   if(choice.nextEventId){
     var ni=findEvIdx(choice.nextEventId);
     if(ni>=0){idx=ni;render();return;}
   }
+  // Default: continue to next event
   next();
 }
 function restartGame(){loadSceneByIdx(0);}
@@ -1091,7 +1175,10 @@ function toggleMusic(){
 
 function render(){
   if(!sc){showEnding();return;}
-  const ev=sc.events[idx];if(!ev){const n=sceneListIdx+1;if(n<ALL_SCENES.length){loadSceneByIdx(n);}else{showEnding();}return;}
+  const ev=sc.events[idx];
+  // 'end' event: immediately go to ending screen
+  if(ev&&ev.type==='end'){showEnding();return;}
+  if(!ev){const n=sceneListIdx+1;if(n<ALL_SCENES.length){loadSceneByIdx(n);}else{showEnding();}return;}
   const bgId=ev.bg||sc.bg;const bg=bgId?DATA.bgs.find(b=>b.id===bgId):null;
   const char=DATA.chars.find(c=>c.name===ev.char);
   const spr=char?char.sprites.find(s=>s.id===ev.sprite):null;
@@ -1289,6 +1376,20 @@ render=function(){
     scheduleAuto();
   }
 };
+
+// ── Fixed 1360x765 canvas with CSS scale to fit viewport ──
+function scaleGame(){
+  var g=document.getElementById('g');
+  if(!g)return;
+  var sw=window.innerWidth;
+  var sh=window.innerHeight;
+  var scaleX=sw/1360;
+  var scaleY=sh/765;
+  var scale=Math.min(scaleX,scaleY);
+  g.style.transform='scale('+scale+')';
+}
+scaleGame();
+window.addEventListener('resize',scaleGame);
 
 if(DATA.settings&&DATA.settings.askPlayerName){showNameScreen();}else{loadSceneByIdx(0);}
 <\/script></body></html>`;
